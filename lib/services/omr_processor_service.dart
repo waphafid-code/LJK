@@ -1001,7 +1001,7 @@ class OmrProcessorService {
         cv.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv.THRESH_BINARY_INV,
         adaptiveThresholdBlockSize,
-        adaptiveThresholdC,
+        adaptiveThresholdC.toDouble(),
       );
 
       final w = thresh.cols;
@@ -1435,7 +1435,7 @@ class OmrProcessorService {
         cv.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv.THRESH_BINARY_INV,
         blockSize,
-        adaptiveThresholdC,
+        adaptiveThresholdC.toDouble(),
       );
 
       const dstW = LjkGridLayout.canonicalWidth;

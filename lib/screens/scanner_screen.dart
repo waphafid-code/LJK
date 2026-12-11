@@ -564,7 +564,10 @@ class _ScannerScreenState extends State<ScannerScreen>
       final draft = await widget.provider.processCapturedImage(bytes);
       if (!mounted) return;
 
-      if (draft.ocrMatch.isHighConfidence) {
+      // Unknown / low-confidence identity (confidence < 0.68 or margin
+      // < 0.08, or no student identified at all) gets the alert sound; the
+      // result screen then forces an explicit student pick.
+      if (draft.hasConfidentIdentity) {
         await SystemSound.play(SystemSoundType.click);
       } else {
         await SystemSound.play(SystemSoundType.alert);

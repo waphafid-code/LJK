@@ -10,6 +10,7 @@ import 'package:permission_handler/permission_handler.dart';
 import '../models/answer_key_model.dart';
 import '../providers/app_state_provider.dart';
 import '../widgets/ljk_overlay_painter.dart';
+import '../widgets/scan_progress_widget.dart';
 import 'scan_result_screen.dart';
 
 /// Live camera viewfinder with TIPE A/B toggle (auto-adapted by LJK OCR),
@@ -54,6 +55,14 @@ class _ScannerScreenState extends State<ScannerScreen>
   DateTime? _stableSince;
   List<int>? _prevLumaSample;
 
+  // Part C: status progres pemindaian lokal. Hanya berubah dari transisi
+  // nyata pipeline (listener provider di bawah) atau dari selesainya
+  // processCapturedImage — tidak ada timer / kenaikan progres palsu.
+  // ValueNotifier dipakai supaya hanya overlay progres yang rebuild saat
+  // tahap berubah, bukan seluruh Stack kamera.
+  final ValueNotifier<ScanProgressState> _scanProgress =
+      ValueNotifier<ScanProgressState>(const ScanProgressState.initial());
+
   @override
   void initState() {
     super.initState();
@@ -62,6 +71,7 @@ class _ScannerScreenState extends State<ScannerScreen>
       vsync: this,
       duration: const Duration(milliseconds: 2100),
     );
+    widget.provider.addListener(_syncScanProgressFromProvider);
     _initCameraWithPermission();
   }
 
@@ -84,14 +94,14 @@ class _ScannerScreenState extends State<ScannerScreen>
     }
   }
 
-  bool get _shouldAnimateBeam =>
-      widget.isActiveTab &&
-      (_autoScanEnabled || widget.provider.isProcessingScan);
+  bool get _shouldAnimateBeam => widget.isActiveTab && _autoScanEnabled;
 
   @override
   void dispose() {
     _cameraInitEpoch++;
     WidgetsBinding.instance.removeObserver(this);
+    widget.provider.removeListener(_syncScanProgressFromProvider);
+    _scanProgress.dispose();
     _focusClearTimer?.cancel();
     _scanBeamController.dispose();
     _stopImageStreamSafe();
@@ -112,6 +122,27 @@ class _ScannerScreenState extends State<ScannerScreen>
     } else if (_scanBeamController.isAnimating) {
       _scanBeamController.stop();
     }
+  }
+
+  /// Menerjemahkan transisi tahap nyata provider
+  /// (`processingStep` 1 = OMR, 2 = OCR identitas, 3 = paket / skor)
+  /// menjadi status progres lokal. Dipanggil lewat listener provider,
+  /// jadi overlay bergerak tepat saat pipeline berpindah tahap.
+  void _syncScanProgressFromProvider() {
+    if (!mounted) return;
+    _setScanProgress(
+      ScanProgressState.fromProvider(
+        isProcessing: widget.provider.isProcessingScan,
+        processingStep: widget.provider.processingStep,
+      ),
+    );
+  }
+
+  void _setScanProgress(ScanProgressState next) {
+    // ValueNotifier hanya memberi tahu pendengar bila nilainya berubah
+    // (ScanProgressState mengimplementasikan ==), jadi tahap yang sama
+    // tidak memicu rebuild berulang.
+    _scanProgress.value = next;
   }
 
   @override
@@ -559,7 +590,19 @@ class _ScannerScreenState extends State<ScannerScreen>
   }
 
   Future<void> _processAndNavigate(Uint8List bytes) async {
-    _syncBeamAnimation(active: true);
+    // Matikan dulu beam pindai: repaint CustomPaint tiap frame selama
+    // pemrosesan bersaing dengan pratinjau kamera + OCR. Indikator
+    // pemrosesan sekarang overlay progres bertahap di bawah.
+    _syncBeamAnimation(active: false);
+    // Publikasikan tahap nyata pertama, lalu yield satu giliran event
+    // loop supaya overlay sempat menggambar frame pertamanya SEBELUM
+    // pekerjaan berat (OMR isolate + persiapan gambar OCR di isolate
+    // utama) dimulai. Tanpa yield ini, label tahap pertama bisa tidak
+    // pernah ter-paint sampai pekerjaan selesai.
+    _setScanProgress(
+      const ScanProgressState(step: ScanStep.membacaJawaban, progress: 0.25),
+    );
+    await Future<void>.delayed(Duration.zero);
     try {
       final draft = await widget.provider.processCapturedImage(bytes);
       if (!mounted) return;
@@ -573,6 +616,17 @@ class _ScannerScreenState extends State<ScannerScreen>
         await SystemSound.play(SystemSoundType.alert);
         await HapticFeedback.heavyImpact();
       }
+
+      if (!mounted) return;
+
+      // Draf selesai: tampilkan status 100% satu frame (yield di bawah)
+      // sebelum pindah ke layar hasil — tempat guru benar-benar menyimpan.
+      // Provider sudah mematikan isProcessingScan di finally-nya, jadi
+      // overlay tetap terlihat lewat kondisi progress >= 1.0 di build().
+      _setScanProgress(
+        const ScanProgressState(step: ScanStep.menyimpanHasil, progress: 1.0),
+      );
+      await Future<void>.delayed(Duration.zero);
 
       if (!mounted) return;
       final saved = await Navigator.of(context).push<bool>(
@@ -595,6 +649,7 @@ class _ScannerScreenState extends State<ScannerScreen>
     } catch (e) {
       _showError('Gagal memproses LJK: $e');
     } finally {
+      _setScanProgress(const ScanProgressState.initial());
       if (mounted) {
         _syncBeamAnimation(active: _shouldAnimateBeam);
       }
@@ -937,41 +992,25 @@ class _ScannerScreenState extends State<ScannerScreen>
                 ),
               ),
 
-              if (widget.provider.isProcessingScan)
-                Container(
-                  color: const Color(0xCC0F172A),
-                  child: Center(
-                    child: Container(
-                      margin: const EdgeInsets.symmetric(horizontal: 28),
-                      padding: const EdgeInsets.all(22),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF1E293B),
-                        borderRadius: BorderRadius.circular(18),
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const CircularProgressIndicator(
-                            color: Color(0xFF10B981),
-                          ),
-                          const SizedBox(height: 14),
-                          Text(
-                            widget.provider.processingStageMessage.isNotEmpty
-                                ? widget.provider.processingStageMessage
-                                : 'Membaca Identitas & Mengoreksi Jawaban...',
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 14,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
+              // Overlay progres bertahap (Part C). ValueListenableBuilder
+              // membuat hanya overlay ini yang rebuild saat tahap berubah,
+              // bukan seluruh Stack kamera. Terlihat selama provider
+              // memproses, plus satu frame pada 100% untuk serah-terima
+              // draf (provider sudah mematikan isProcessingScan saat
+              // draf kembali, jadi kondisi lokal ini yang menahannya).
+              Positioned.fill(
+                child: ValueListenableBuilder<ScanProgressState>(
+                  valueListenable: _scanProgress,
+                  builder: (context, progress, _) {
+                    final visible = widget.provider.isProcessingScan ||
+                        progress.progress >= 1.0;
+                    if (!visible) return const SizedBox.shrink();
+                    return AbsorbPointer(
+                      child: ScanProgressWidget(state: progress),
+                    );
+                  },
                 ),
+              ),
             ],
           ),
         );

@@ -21,27 +21,48 @@ enum ScanFilterMode {
   final String label;
 }
 
+/// Minimum OCR confidence for an identity to be accepted without an explicit
+/// teacher pick. Below this the student is "unknown", never a guessed default.
+const double kIdentityConfidenceThreshold = 0.68;
+
+/// Minimum gap between the best and second-best candidate scores for an
+/// identity to be accepted without an explicit teacher pick.
+const double kIdentityMarginThreshold = 0.08;
+
 /// Transient result passed from ScannerScreen to ScanResultScreen before saving.
+///
+/// The identified student is nullable on purpose: when OCR cannot identify
+/// the sheet confidently, [selectedStudent] is null and the draft must not be
+/// saved until the teacher picks a student. It never defaults to
+/// `students.first` (previously Aditya / XE1_01).
 class PendingScanDraft {
   PendingScanDraft({
     required this.ocrMatch,
     required this.omrResult,
-    required this.selectedStudent,
+    this.selectedStudent,
     required this.packageType,
     required this.originalImageBytes,
     this.detectedSheetPackage,
     ExamPackage? manualTogglePackage,
     this.essayOcrLines = const <String>[],
+    this.isRescan = false,
   }) : manualTogglePackage = manualTogglePackage ?? packageType;
 
   final OcrMatchResult ocrMatch;
   final OmrProcessingResult omrResult;
-  final Student selectedStudent;
+
+  /// Identified student, or null when OCR could not identify one confidently.
+  final Student? selectedStudent;
   final ExamPackage packageType;
   final Uint8List originalImageBytes;
   final ExamPackage? detectedSheetPackage;
   final ExamPackage manualTogglePackage;
   final List<String> essayOcrLines;
+
+  /// Hint only: true when the identified student already has a saved result,
+  /// i.e. saving this draft would overwrite it (re-scan). No score penalty
+  /// is applied for re-scans anywhere in this provider.
+  final bool isRescan;
 
   bool get isPackageAutoDetected => detectedSheetPackage != null;
 
@@ -49,17 +70,74 @@ class PendingScanDraft {
       detectedSheetPackage != null &&
       detectedSheetPackage != manualTogglePackage;
 
-  /// True when OCR failed or had low confidence (<45%) and fell back to a default
-  /// student, requiring explicit teacher confirmation before saving.
-  bool get requiresManualStudentConfirmation =>
-      ocrMatch.matchedStudent == null || ocrMatch.confidence < 0.45;
+  // ---- OCR decision log: raw text, top-3 candidates + scores, margin, class ----
+
+  /// Raw OCR text the identity decision was made from.
+  String get rawOcrText => ocrMatch.rawOcrText;
+
+  /// Class detected from the sheet header, if any.
+  String? get detectedClass => ocrMatch.detectedClass;
+
+  /// Top-3 candidate students, best first (empty when OCR read nothing).
+  List<Student> get topCandidates => ocrMatch.topCandidates;
+
+  /// Candidate scores by student id (0.0-1.0), as reported by the matcher.
+  Map<String, double> get topCandidateScores => ocrMatch.candidateScores;
+
+  /// Score of [student] in the OCR decision, or null when the matcher did
+  /// not score this student (e.g. grid fallbacks list unscored pool members).
+  double? scoreFor(Student student) => ocrMatch.candidateScores[student.id];
+
+  /// Gap between the best and second-best candidate scores.
+  ///
+  /// A single scored candidate has no competitor (margin 1.0); no scored
+  /// candidate at all means no usable evidence (margin 0.0).
+  static double marginFor(OcrMatchResult match) {
+    final scores = match.candidateScores.values.toList()
+      ..sort((a, b) => b.compareTo(a));
+    if (scores.isEmpty) return 0.0;
+    if (scores.length == 1) return 1.0;
+    return (scores[0] - scores[1]).clamp(0.0, 1.0);
+  }
+
+  /// Margin of this draft's OCR decision (see [marginFor]).
+  double get ocrMargin => marginFor(ocrMatch);
+
+  /// True when OCR identified a student confidently: a match exists with
+  /// confidence >= 0.68 and a top-2 margin >= 0.08.
+  ///
+  /// NOTE: the matcher still returns its best guess even at confidence 0.0,
+  /// so this provider — not the matcher — decides whether the identity is
+  /// usable. [selectedStudent] is only ever that confident match.
+  bool get hasConfidentIdentity =>
+      ocrMatch.matchedStudent != null &&
+      ocrMatch.confidence >= kIdentityConfidenceThreshold &&
+      ocrMargin >= kIdentityMarginThreshold;
+
+  /// True when a student has been identified for this draft.
+  bool get hasIdentifiedStudent => selectedStudent != null;
+
+  /// True when OCR did not identify the student confidently and the teacher
+  /// must confirm/pick the student explicitly before saving.
+  bool get requiresManualStudentConfirmation => !hasConfidentIdentity;
+
+  /// A draft with no identified student must not be saved (and never as a
+  /// fallback student). The result screen disables saving until a pick.
+  bool get canSave => selectedStudent != null;
 
   ScanResult toScanResult() {
+    final student = selectedStudent;
+    if (student == null) {
+      throw StateError(
+        'Tidak dapat menyimpan: siswa belum teridentifikasi. '
+        'Pilih siswa terlebih dahulu.',
+      );
+    }
     return ScanResult(
-      studentId: selectedStudent.id,
-      nama: selectedStudent.nama,
-      kelas: selectedStudent.kelas,
-      noAbsen: selectedStudent.noAbsen,
+      studentId: student.id,
+      nama: student.nama,
+      kelas: student.kelas,
+      noAbsen: student.noAbsen,
       packageType: packageType,
       pgBiasa: omrResult.pgBiasa,
       pgKompleks: omrResult.pgKompleks,
@@ -282,24 +360,32 @@ class AppStateProvider extends ChangeNotifier {
         _updateProcessingStage(3, 'Menghitung skor LJK...');
       }
 
-      final fallbackStudent = _students.isNotEmpty
-          ? _students.first
-          : const Student(
-              id: 'XE1_01',
-              kelas: 'X E.1',
-              noAbsen: 1,
-              nama: 'SISWA TIDAK TERDETEKSI',
-            );
+      // The matcher returns its best guess even at confidence 0.0, so the
+      // provider gates it: only a confident match (confidence >= 0.68 and
+      // top-2 margin >= 0.08) becomes the selected student. Otherwise the
+      // draft stays unidentified (selectedStudent: null) — never
+      // students.first — and the result screen forces an explicit pick.
+      final rawMatch = ocrMatch.matchedStudent;
+      final effectiveStudent = rawMatch != null &&
+              ocrMatch.confidence >= kIdentityConfidenceThreshold &&
+              PendingScanDraft.marginFor(ocrMatch) >= kIdentityMarginThreshold
+          ? rawMatch
+          : null;
 
       return PendingScanDraft(
         ocrMatch: ocrMatch,
         omrResult: omrResult,
-        selectedStudent: ocrMatch.matchedStudent ?? fallbackStudent,
+        selectedStudent: effectiveStudent,
         packageType: resolvedPackage,
         detectedSheetPackage: detectedPkg,
         manualTogglePackage: manualPackage,
         originalImageBytes: imageBytes,
         essayOcrLines: essayLines,
+        // Re-scan hint only: the student already has a saved result, so
+        // saving would overwrite it. No already-scanned score penalty is
+        // applied here (nor anywhere else in this provider).
+        isRescan: effectiveStudent != null &&
+            _scanHistory.containsKey(effectiveStudent.id),
       );
     } finally {
       _isProcessingScan = false;

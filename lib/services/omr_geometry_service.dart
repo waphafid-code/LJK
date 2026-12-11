@@ -8,6 +8,11 @@ import '../models/layout_config_model.dart';
 import 'omr_processor_service.dart';
 
 /// Result of automatic full-sheet orientation detection + 4-point perspective rectification.
+///
+/// Part C: [warpPath] records how this result reached canonical
+/// coordinates ('homography' when rectified, 'resize' when the sheet was
+/// only resized to canonical size). Labels are defined in
+/// [OmrProcessorService] so every engine reports the same vocabulary.
 class RectifiedSheetResult {
   const RectifiedSheetResult({
     required this.image,
@@ -15,6 +20,7 @@ class RectifiedSheetResult {
     required this.binary,
     required this.wasRectified,
     required this.detectedSkewDegrees,
+    this.warpPath = OmrProcessorService.warpPathResize,
   });
 
   final img.Image image;
@@ -22,6 +28,7 @@ class RectifiedSheetResult {
   final Uint8List binary;
   final bool wasRectified;
   final double detectedSkewDegrees;
+  final String warpPath;
 }
 
 /// Computer-vision geometry engine for real handheld LJK photos:
@@ -29,6 +36,12 @@ class RectifiedSheetResult {
 /// 2) Strip-tracked printed SMAN 4 Padang divider line fitting (H_mid, H_uraian, V_bsLeft, V_sepX, ...)
 /// 3) Overdetermined 4-point/multi-point Perspective Homography warp to upright canonical (1000x1400)
 /// 4) Stage-2 Self-Locking 2D Periodic Comb-Filter alignment onto actual printed bubble rings.
+///
+/// Part C: every warp path in this service targets the same canonical size
+/// ([canonicalW] x [canonicalH], 1000x1400) — see [rectifyLjkSheet] and
+/// the warp-path labels in [OmrProcessorService]. Binarisation here uses
+/// the frozen [OmrProcessorService] adaptive-threshold constants, never
+/// ad-hoc literals, so the Pure Dart geometry matches the OpenCV path.
 class OmrGeometryService {
   static const int canonicalW = LjkGridLayout.canonicalWidth;
   static const int canonicalH = LjkGridLayout.canonicalHeight;
@@ -369,6 +382,7 @@ class OmrGeometryService {
         binary: binary,
         wasRectified: false,
         detectedSkewDegrees: 0.0,
+        warpPath: OmrProcessorService.warpPathResize,
       );
     }
 
@@ -397,6 +411,7 @@ class OmrGeometryService {
       binary: warpedBinary,
       wasRectified: true,
       detectedSkewDegrees: res.skewDegrees,
+      warpPath: OmrProcessorService.warpPathHomography,
     );
   }
 
@@ -418,8 +433,11 @@ class OmrGeometryService {
       blurred,
       w,
       h,
-      blockSize: math.max(25, ((w ~/ 20) | 1)),
-      c: 12,
+      blockSize: math.max(
+        OmrProcessorService.adaptiveThresholdMinBlockSize,
+        ((w ~/ OmrProcessorService.adaptiveThresholdBlockDivisor) | 1),
+      ),
+      c: OmrProcessorService.adaptiveThresholdC,
     );
 
     final rect = rectifyLjkSheet(

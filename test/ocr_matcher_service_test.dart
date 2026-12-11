@@ -376,4 +376,78 @@ KELAS : X E.2
       expect(res.confidence, greaterThanOrEqualTo(0.85));
     });
   });
+
+  group('Class-first hard filter never falls back to X E.1 (Part A)', () {
+    test('noisy X E.3 student with correct class never returns an X E.1 student', () {
+      const ocrText = '''
+NAMA : PAVEL ABERCEO PERSANDEX
+KELAS : X E.3
+''';
+      final res = matcher.matchFromRawText(ocrText, allStudents);
+      expect(res.detectedClass, 'X E.3');
+      expect(res.matchedStudent?.id, 'XE3_27');
+      expect(res.matchedStudent?.nama, 'PAVEL ABERCIO PERSANDES');
+      expect(res.matchedStudent?.kelas, 'X E.3');
+      // Class-first hard filter: every candidate comes from X E.3 only.
+      expect(res.topCandidates, isNotEmpty);
+      expect(res.topCandidates.every((s) => s.kelas == 'X E.3'), isTrue);
+      expect(
+        res.topCandidates.any((s) => s.kelas == 'X E.1'),
+        isFalse,
+      );
+    });
+
+    test('noisy X E.6 student with correct class never returns an X E.1 student', () {
+      const ocrText = '''
+NAMA : SHADRINA KAMULA
+KELAS : X E.6
+''';
+      final res = matcher.matchFromRawText(ocrText, allStudents);
+      expect(res.detectedClass, 'X E.6');
+      expect(res.matchedStudent?.id, 'XE6_36');
+      expect(res.matchedStudent?.nama, 'SHADRINA KAMILA');
+      expect(res.matchedStudent?.kelas, 'X E.6');
+      expect(res.topCandidates, isNotEmpty);
+      expect(res.topCandidates.every((s) => s.kelas == 'X E.6'), isTrue);
+      expect(
+        res.topCandidates.any((s) => s.kelas == 'X E.1'),
+        isFalse,
+      );
+    });
+
+    test('unreadable class + ambiguous cross-class name returns null with top-3 excluding X E.1', () {
+      // 'MUHAMMAD RIZKY' is near-identical for XE3_22 'MUHAMMAD RIZKI'
+      // and XE6_24 'MUHAMMAD RIZKY AS-SHIDIQ': without a class the margin
+      // collapses, so nobody may be auto-accepted — and no X E.1 student
+      // may appear among the manual-confirmation candidates.
+      const ocrText = 'MUHAMMAD RIZKY';
+      final res = matcher.matchFromRawText(ocrText, allStudents);
+      expect(res.detectedClass, isNull);
+      expect(res.matchedStudent, isNull);
+      expect(res.margin, lessThan(0.08));
+      expect(res.topCandidates.length, 3);
+      expect(res.topCandidates.first.id, 'XE6_24');
+      expect(
+        res.topCandidates.take(2).map((s) => s.id),
+        containsAll(<String>['XE6_24', 'XE3_22']),
+      );
+      expect(
+        res.topCandidates.any((s) => s.kelas == 'X E.1'),
+        isFalse,
+      );
+    });
+
+    test('unreadable class is reported as null, never defaulted to X E.1', () {
+      const ocrText = '''
+SMAN 4 PADANG
+FAKHIRA MAISA RISAN1
+''';
+      final res = matcher.matchFromRawText(ocrText, allStudents);
+      expect(res.detectedClass, isNull);
+      expect(res.detectedClass, isNot('X E.1'));
+      // A confident name match may still resolve without a class, but
+      // the class itself is never invented.
+      expect(res.matchedStudent?.id, 'XE2_05');
+    });
+  });
 }

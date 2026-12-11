@@ -39,12 +39,29 @@ class IdentityGridReadResult {
     required this.detectedAbsen,
     required this.detectedNameLetters,
     this.detectedPackage,
+    this.engineFallback = false,
   });
 
   final String? detectedClass;
   final int? detectedAbsen;
   final String detectedNameLetters;
   final ExamPackage? detectedPackage;
+
+  /// Part C: true when the OpenCV identity reader failed and this result
+  /// came from the Pure Dart reader instead. Callers must surface this
+  /// (flag for review) rather than treat the two engines' geometry as
+  /// silently interchangeable.
+  final bool engineFallback;
+
+  IdentityGridReadResult copyWith({bool? engineFallback}) {
+    return IdentityGridReadResult(
+      detectedClass: detectedClass,
+      detectedAbsen: detectedAbsen,
+      detectedNameLetters: detectedNameLetters,
+      detectedPackage: detectedPackage,
+      engineFallback: engineFallback ?? this.engineFallback,
+    );
+  }
 
   String get summaryText {
     final parts = <String>[
@@ -273,6 +290,13 @@ class OmrEvaluationResult {
 }
 
 /// Complete output of OMR processing, including clean & annotated warped preview bytes.
+///
+/// Part C audit trail: [warpPath] records which warp produced the canonical
+/// image ('perspective' | 'homography' | 'resize' | 'pure-dart' | 'unknown')
+/// and [engineFallback] records whether the Pure Dart engine graded the
+/// sheet because OpenCV failed (or was forced off). A fallback result is
+/// still a usable grading, but it must be flagged for review — never
+/// silently treated as identical to an OpenCV result.
 class OmrProcessingResult {
   const OmrProcessingResult({
     required this.evaluation,
@@ -280,6 +304,8 @@ class OmrProcessingResult {
     required this.cleanWarpedImageBytes,
     required this.usedPerspectiveWarp,
     required this.usedOpenCv,
+    this.warpPath = 'unknown',
+    this.engineFallback = false,
     this.effectiveLayout,
     this.alignedCells,
   });
@@ -289,6 +315,8 @@ class OmrProcessingResult {
   final Uint8List cleanWarpedImageBytes;
   final bool usedPerspectiveWarp;
   final bool usedOpenCv;
+  final String warpPath;
+  final bool engineFallback;
   final LayoutConfig? effectiveLayout;
   final List<LjkBubbleCell>? alignedCells;
 
@@ -302,15 +330,69 @@ class OmrProcessingResult {
   int get totalNeedsCheck => evaluation.totalNeedsCheck;
 }
 
-/// Offline 2B-pencil OMR processor running CLAHE + adaptiveThreshold(31, 12) +
+/// Offline 2B-pencil OMR processor running CLAHE + adaptiveThreshold +
 /// Relative Contrast Scoring inside `Isolate.run()`.
+///
+/// Part C: the image pipeline parameters below are FROZEN named constants.
+/// The OpenCV and Pure Dart engines must binarise the same sheet the same
+/// way, and every warp/resize path targets the same canonical size
+/// (`LjkGridLayout.canonicalWidth` x `LjkGridLayout.canonicalHeight`,
+/// 1000x1400). Change a constant only deliberately, with the boundary
+/// tests in test/omr_processor_service_test.dart updated to match.
 class OmrProcessorService {
   static const int maxInputWidth = 1600;
   static const double innerCellMarginRatio = 0.19;
+
+  // --- Frozen 2B-pencil pipeline parameters (Part C) ---
+  // CLAHE clip limit / tile grid and Gaussian blur kernel, shared by the
+  // OpenCV paths. The Pure Dart equivalent is the tile-based local
+  // contrast stretch in [applyLocalContrastStretchClahe] (same 8x8 tiles).
+  static const double claheClipLimit = 2.5;
+  static const int claheTileGridSize = 8;
+  static const int gaussianBlurKernelSize = 5;
+  // Adaptive-threshold parameters. The main pipeline scales the block
+  // size as max(adaptiveThresholdMinBlockSize, width ~/ divisor | 1);
+  // the identity-grid reader uses the fixed [adaptiveThresholdBlockSize].
+  // (An older comment said C=13; the code always used C=12 — frozen at 12.)
+  static const int adaptiveThresholdBlockSize = 31;
+  static const int adaptiveThresholdC = 12;
+  static const int adaptiveThresholdBlockDivisor = 20;
+  static const int adaptiveThresholdMinBlockSize = 25;
+
+  /// Default fill threshold. Frozen — see
+  /// [AnswerKeyConfig.defaultFillThreshold]. Kept in sync with it; the
+  /// value must not change mid-batch (see [AnswerKeyConfig.fillThreshold]).
+  static const double defaultFillThreshold = 0.42;
+
+  /// Hysteresis half-width around the 0.42 / 0.30 / 0.16 decision
+  /// thresholds. A fill-ratio change of 0.01 (one re-photography wobble)
+  /// must never flip a verdict: values within ±[hysteresis] of a
+  /// threshold stay [AnswerStatus.needsCheck] instead of grading.
+  static const double hysteresis = 0.03;
+
   static const double grayZoneMinRatio = 0.25;
+
+  /// Top of the gray zone: a top fill below this is ambiguous 2B grey,
+  /// never a decisive mark. Equals [defaultFillThreshold].
+  static const double grayZoneMaxRatio = defaultFillThreshold;
   static const double relativeWinMinFill = 0.30;
   static const double relativeWinMinDelta = 0.16;
   static const double doubleDarkSecondFill = 0.32;
+
+  /// Fill ratios produced by unshaded hollow printed option letters
+  /// ('A'..'F' printed on the sheet score ~0.35..0.49 with no pencil at
+  /// all). A top fill inside this band is NOT a decisive mark on its own:
+  /// the relative-contrast rule must not override the gray zone for it.
+  static const double printedLetterBandMin = 0.35;
+  static const double printedLetterBandMax = 0.49;
+
+  /// Warp-path labels persisted on [OmrProcessingResult.warpPath] and
+  /// [ScanResult.warpPath] (see scan_result_model.dart).
+  static const String warpPathPerspective = 'perspective';
+  static const String warpPathHomography = 'homography';
+  static const String warpPathResize = 'resize';
+  static const String warpPathPureDart = 'pure-dart';
+  static const String warpPathUnknown = 'unknown';
 
   /// Rectifies rotated/keystone-tilted LJK photos onto upright canonical coordinates
   /// before OCR header cropping so `Nama`, `Kelas`, and `PAKET A/B` read reliably.
@@ -321,11 +403,18 @@ class OmrProcessorService {
   }
 
   /// Processes answer area of [imageBytes] in a background isolate.
+  ///
+  /// [fillThreshold] must be the same value for every scan in a batch
+  /// (see [AnswerKeyConfig.fillThreshold]). [forcePureDart] is a
+  /// diagnostic/test hook: when true the OpenCV engine is skipped and the
+  /// Pure Dart engine runs instead, flagged with `engineFallback: true`
+  /// on the result — the same flag a real OpenCV failure produces.
   Future<OmrProcessingResult> processImage({
     required Uint8List imageBytes,
     required PackageAnswerKey answerKey,
     LayoutConfig? layoutConfig,
-    double fillThreshold = 0.42,
+    double fillThreshold = defaultFillThreshold,
+    bool forcePureDart = false,
   }) {
     final keyJson = answerKey.toJson();
     final pkg = answerKey.packageType;
@@ -337,6 +426,7 @@ class OmrProcessorService {
         packageType: pkg,
         layoutJson: layoutJson,
         fillThreshold: fillThreshold,
+        forcePureDart: forcePureDart,
       ),
     );
   }
@@ -364,6 +454,8 @@ class OmrProcessorService {
     required Set<int> remainingNeedsCheckNumbers,
     required bool usedPerspectiveWarp,
     required bool usedOpenCv,
+    String warpPath = warpPathUnknown,
+    bool engineFallback = false,
     Map<int, Map<String, double>>? existingFillRatios,
     List<LjkBubbleCell>? alignedCells,
   }) {
@@ -398,8 +490,11 @@ class OmrProcessorService {
           gaussianBlur3x3(applyLocalContrastStretchClahe(gray, dw, dh), dw, dh),
           dw,
           dh,
-          blockSize: math.max(25, ((dw ~/ 20) | 1)),
-          c: 12,
+          blockSize: math.max(
+            adaptiveThresholdMinBlockSize,
+            ((dw ~/ adaptiveThresholdBlockDivisor) | 1),
+          ),
+          c: adaptiveThresholdC,
         );
         final rawCells = LjkGridLayout.computeCells(
           answerKey,
@@ -426,6 +521,8 @@ class OmrProcessorService {
       cleanWarpedImageBytes: cleanWarpedImageBytes,
       usedPerspectiveWarp: usedPerspectiveWarp,
       usedOpenCv: usedOpenCv,
+      warpPath: warpPath,
+      engineFallback: engineFallback,
       effectiveLayout: layoutConfig,
       alignedCells: resolvedCells,
     );
@@ -437,7 +534,7 @@ class OmrProcessorService {
     required Map<int, Set<String>> detectedByQuestion,
     required PackageAnswerKey answerKey,
     Map<int, Map<String, double>>? fillRatiosByQuestion,
-    double fillThreshold = 0.42,
+    double fillThreshold = defaultFillThreshold,
   }) {
     final details = <QuestionDetailResult>[];
     var qNum = 1;
@@ -470,22 +567,34 @@ class OmrProcessorService {
         final spanAboveBaseline = math.max(0.0, rowMax - baseline);
         final relGapRequired = math.max(0.14, spanAboveBaseline * 0.38);
         detected = <String>{};
-        for (final entry in ratios.entries) {
+        // Deterministic order (fill desc, option letter asc) so the
+        // detected set never depends on map-insertion order.
+        final sortedRatios = ratios.entries.toList()
+          ..sort(_compareFillEntries);
+        for (final entry in sortedRatios) {
           // Only grade options within allowedPgOptions (e.g., A-E); pre-printed
           // extra column 'F' still serves as unshaded row baseline reference.
           if (!PackageAnswerKey.allowedPgOptions.contains(entry.key) &&
               !expectedSet.contains(entry.key)) {
             continue;
           }
+          // Relative-contrast win must not fire for a value inside the
+          // printed-letter band when the row baseline is itself printed
+          // ink: such a value is a hollow letter, not a 2B mark.
+          final inPrintedBand = entry.value >= printedLetterBandMin &&
+              entry.value <= printedLetterBandMax;
           final isRelativeStrong = baseline <= 0.34 &&
               entry.value >= 0.34 &&
-              spanAboveBaseline >= 0.16 &&
-              (entry.value - baseline) >= relGapRequired;
+              spanAboveBaseline >= relativeWinMinDelta &&
+              (entry.value - baseline) >= relGapRequired &&
+              !(inPrintedBand && baseline >= grayZoneMinRatio);
           if (entry.value >= fillThreshold || isRelativeStrong) {
             detected.add(entry.key);
-          } else if (entry.value >= 0.385 &&
-              (entry.value - baseline) >= 0.16 &&
+          } else if (entry.value >= fillThreshold - hysteresis &&
+              (entry.value - baseline) >= relativeWinMinDelta &&
               (rowMax - entry.value) <= 0.48) {
+            // Gray-zone candidate within ±hysteresis below the threshold:
+            // ambiguous 2B grey, not a decisive mark (was a 0.385 literal).
             hasGrayZone = true;
           }
         }
@@ -562,39 +671,81 @@ class OmrProcessorService {
         ? const <String, double>{}
         : Map<String, double>.unmodifiable(ratios);
 
+    // Shared needsCheck construction for every ambiguous branch below.
+    QuestionDetailResult needsCheckResult(Set<String> detected) {
+      return QuestionDetailResult(
+        number: qNum,
+        type: type,
+        detectedOptions: detected,
+        expectedOptions: expectedSet,
+        status: AnswerStatus.needsCheck,
+        needsCheck: true,
+        fillRatios: ratioCopy,
+      );
+    }
+
     if (ratios != null && ratios.isNotEmpty) {
-      final sorted = ratios.entries.toList()
-        ..sort((a, b) => b.value.compareTo(a.value));
+      // Deterministic order: darkest first; exact ties break
+      // alphabetically (A before B ...) so the same ratios always pick
+      // the same leading option, never map-insertion order.
+      final sorted = ratios.entries.toList()..sort(_compareFillEntries);
       final top = sorted.first;
       final second = sorted.length > 1
           ? sorted[1]
           : MapEntry<String, double>('', 0.0);
+      final delta = top.value - second.value;
+      // A fill inside the printed-letter band (hollow printed option
+      // letters alone score ~0.35..0.49) is not a decisive 2B mark.
+      final inPrintedBand = top.value >= printedLetterBandMin &&
+          top.value <= printedLetterBandMax;
+      // A relative gap within ±hysteresis of 0.16 is ambiguous: a 0.01
+      // re-scan wobble must not flip correct/wrong.
+      final decisiveDelta = delta >= relativeWinMinDelta + hysteresis;
+      final ambiguousDelta = delta >= relativeWinMinDelta - hysteresis &&
+          delta < relativeWinMinDelta + hysteresis;
 
-      // 1) Two options both clearly dark AND close together -> Jawaban Ganda (Wrong)
+      // 1) Two options both clearly dark AND close together -> Jawaban Ganda (Wrong).
+      // A gap inside the hysteresis band around 0.16 is ambiguous, not a
+      // double mark; a decisive gap falls through to the relative winner.
       final multiThresh = math.max(fillThreshold, 0.48);
-      if (top.value >= multiThresh &&
-          second.value >= multiThresh &&
-          (top.value - second.value) < relativeWinMinDelta) {
-        final multi = sorted
-            .where((e) => e.value >= multiThresh)
-            .map((e) => e.key)
-            .toSet();
-        return QuestionDetailResult(
-          number: qNum,
-          type: type,
-          detectedOptions: multi,
-          expectedOptions: expectedSet,
-          status: AnswerStatus.multiMarked,
-          needsCheck: false,
-          fillRatios: ratioCopy,
-        );
+      if (top.value >= multiThresh && second.value >= multiThresh) {
+        if (delta < relativeWinMinDelta - hysteresis) {
+          final multi = sorted
+              .where((e) => e.value >= multiThresh)
+              .map((e) => e.key)
+              .toSet();
+          return QuestionDetailResult(
+            number: qNum,
+            type: type,
+            detectedOptions: multi,
+            expectedOptions: expectedSet,
+            status: AnswerStatus.multiMarked,
+            needsCheck: false,
+            fillRatios: ratioCopy,
+          );
+        }
+        if (ambiguousDelta) {
+          return needsCheckResult(<String>{top.key, second.key});
+        }
       }
 
-      // 2) Relative contrast winner for 2B pencil: maxFill >= 0.30 & delta >= 0.16
-      // Checked BEFORE doubleDarkSecondFill so unshaded hollow printed letters (~0.35-0.49)
-      // never override a clear shaded bubble (e.g. 0.78 - 0.47 = 0.31).
-      if (top.value >= relativeWinMinFill &&
-          (top.value - second.value) >= relativeWinMinDelta) {
+      // 2) Ambiguous relative gap (within ±hysteresis of 0.16): neither a
+      // clear winner nor a clear double mark -> needsCheck. Checked before
+      // the relative win and the absolute threshold so a 0.01 fill wobble
+      // cannot flip the verdict.
+      if (top.value >= relativeWinMinFill && ambiguousDelta) {
+        return needsCheckResult(<String>{top.key, second.key});
+      }
+
+      // 3) Relative contrast winner for 2B pencil: maxFill >= 0.30 & a
+      // decisive delta >= 0.16 + hysteresis (0.19). It must NOT override
+      // the gray zone when the top fill sits in the printed-letter band
+      // (~0.35-0.49): a hollow printed letter alone scores there.
+      // Checked BEFORE doubleDarkSecondFill so a clear shaded bubble
+      // (e.g. 0.78 - 0.47 = 0.31) is never overridden by printed letters.
+      if (!inPrintedBand &&
+          top.value >= relativeWinMinFill + hysteresis &&
+          decisiveDelta) {
         final chosen = <String>{top.key};
         final isCorrect = top.key == expected;
         return QuestionDetailResult(
@@ -608,21 +759,25 @@ class OmrProcessorService {
         );
       }
 
-      // 3) Second darkest option >= 0.32 with narrow gap -> Perlu Cek (ambiguous/heavy erasure)
+      // 4) Exact tie on the leading fill: never silently crown a winner.
+      // The deterministic sort already puts the alphabetically-first tied
+      // option first, so reporting is stable; the question stays
+      // needsCheck instead of guessing between the tied options.
+      if (second.key.isNotEmpty &&
+          top.value == second.value &&
+          top.value >= grayZoneMinRatio) {
+        return needsCheckResult(<String>{top.key, second.key});
+      }
+
+      // 5) Second darkest option >= 0.32 with narrow gap -> Perlu Cek (ambiguous/heavy erasure)
       if (second.value >= doubleDarkSecondFill) {
-        return QuestionDetailResult(
-          number: qNum,
-          type: type,
-          detectedOptions: <String>{top.key, second.key},
-          expectedOptions: expectedSet,
-          status: AnswerStatus.needsCheck,
-          needsCheck: true,
-          fillRatios: ratioCopy,
-        );
+        return needsCheckResult(<String>{top.key, second.key});
       }
 
-      // 4) Standard threshold
-      if (top.value >= fillThreshold) {
+      // 6) Standard threshold, with hysteresis: only a fill at least 0.03
+      // above the threshold is a decisive mark. A fill inside the
+      // ±0.03 band around the threshold falls through to the gray zone.
+      if (top.value >= fillThreshold + hysteresis) {
         final chosen = <String>{top.key};
         final isCorrect = top.key == expected;
         return QuestionDetailResult(
@@ -636,20 +791,14 @@ class OmrProcessorService {
         );
       }
 
-      // 5) Gray-zone ambiguous mark (0.25 .. fillThreshold without clear relative gap)
+      // 7) Gray-zone ambiguous mark (0.25 .. fillThreshold + hysteresis,
+      // including the ±0.03 band around the threshold) without a clear
+      // relative gap -> needsCheck, never a silent correct/wrong.
       if (top.value >= grayZoneMinRatio) {
-        return QuestionDetailResult(
-          number: qNum,
-          type: type,
-          detectedOptions: const <String>{},
-          expectedOptions: expectedSet,
-          status: AnswerStatus.needsCheck,
-          needsCheck: true,
-          fillRatios: ratioCopy,
-        );
+        return needsCheckResult(const <String>{});
       }
 
-      // 6) Blank
+      // 8) Blank
       return QuestionDetailResult(
         number: qNum,
         type: type,
@@ -714,6 +863,18 @@ class OmrProcessorService {
     );
   }
 
+  /// Deterministic fill ordering: darkest first, exact ties broken by
+  /// option letter (A before B ...) so equal ratios never depend on
+  /// map-insertion order.
+  static int _compareFillEntries(
+    MapEntry<String, double> a,
+    MapEntry<String, double> b,
+  ) {
+    final byValue = b.value.compareTo(a.value);
+    if (byValue != 0) return byValue;
+    return a.key.compareTo(b.key);
+  }
+
   static AnswerStatus _gradeSingleChoice(
     Set<String> detected,
     String expected,
@@ -742,6 +903,7 @@ class OmrProcessorService {
     required ExamPackage packageType,
     required Map<String, dynamic> layoutJson,
     required double fillThreshold,
+    bool forcePureDart = false,
   }) {
     final answerKey = PackageAnswerKey.fromJson(
       answerKeyJson,
@@ -749,21 +911,32 @@ class OmrProcessorService {
     );
     final layoutConfig = LayoutConfig.fromJson(layoutJson);
 
-    try {
-      return _processWithOpenCv(
-        imageBytes: imageBytes,
-        answerKey: answerKey,
-        layoutConfig: layoutConfig,
-        fillThreshold: fillThreshold,
-      );
-    } catch (_) {
-      return _processWithPureDart(
-        imageBytes: imageBytes,
-        answerKey: answerKey,
-        layoutConfig: layoutConfig,
-        fillThreshold: fillThreshold,
-      );
+    // Part C: never silently fall back OpenCV -> Pure Dart. The two
+    // engines produce different geometry, so a failed OpenCV run is
+    // reported with engineFallback=true (and warpPath 'pure-dart') on the
+    // result. The UI/storage layer must flag such scans for review
+    // instead of treating them as identical to an OpenCV scan.
+    // If the Pure Dart engine also fails, the error propagates: no
+    // result is silently fabricated.
+    if (!forcePureDart) {
+      try {
+        return _processWithOpenCv(
+          imageBytes: imageBytes,
+          answerKey: answerKey,
+          layoutConfig: layoutConfig,
+          fillThreshold: fillThreshold,
+        );
+      } catch (_) {
+        // Fall through to the flagged Pure Dart run below.
+      }
     }
+    return _processWithPureDart(
+      imageBytes: imageBytes,
+      answerKey: answerKey,
+      layoutConfig: layoutConfig,
+      fillThreshold: fillThreshold,
+      engineFallback: true,
+    );
   }
 
   static IdentityGridReadResult _readIdentityGridsInIsolate({
@@ -774,7 +947,12 @@ class OmrProcessorService {
     try {
       return _readIdentityGridsOpenCv(imageBytes: imageBytes, layout: layout);
     } catch (_) {
-      return _readIdentityGridsPureDart(imageBytes: imageBytes, layout: layout);
+      // Part C: flag the engine switch instead of silently returning a
+      // Pure Dart reading as if it came from OpenCV.
+      return _readIdentityGridsPureDart(
+        imageBytes: imageBytes,
+        layout: layout,
+      ).copyWith(engineFallback: true);
     }
   }
 
@@ -807,16 +985,23 @@ class OmrProcessorService {
       }
 
       gray = cv.cvtColor(resized, cv.COLOR_BGR2GRAY);
-      clahe = cv.CLAHE.create(2.5, (8, 8));
+      clahe = cv.CLAHE.create(
+        claheClipLimit,
+        (claheTileGridSize, claheTileGridSize),
+      );
       claheMat = clahe.apply(gray);
-      blurred = cv.gaussianBlur(claheMat, (5, 5), 0);
+      blurred = cv.gaussianBlur(
+        claheMat,
+        (gaussianBlurKernelSize, gaussianBlurKernelSize),
+        0,
+      );
       thresh = cv.adaptiveThreshold(
         blurred,
         255,
         cv.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv.THRESH_BINARY_INV,
-        31,
-        12,
+        adaptiveThresholdBlockSize,
+        adaptiveThresholdC,
       );
 
       final w = thresh.cols;
@@ -866,7 +1051,13 @@ class OmrProcessorService {
     final gray = extractLuminance(decoded);
     final stretched = applyLocalContrastStretchClahe(gray, w, h);
     final blurred = gaussianBlur3x3(stretched, w, h);
-    final binary = adaptiveThresholdMeanInv(blurred, w, h, blockSize: 31, c: 12);
+    final binary = adaptiveThresholdMeanInv(
+      blurred,
+      w,
+      h,
+      blockSize: adaptiveThresholdBlockSize,
+      c: adaptiveThresholdC,
+    );
 
     double ratioAt(int rx, int ry, int rw, int rh) {
       var dark = 0;
@@ -1219,19 +1410,32 @@ class OmrProcessorService {
         resized = rawMat.clone();
       }
 
-      // 2B Pencil Pipeline: Grayscale -> CLAHE -> GaussianBlur -> AdaptiveThreshold(block ~ w/20, C=13)
-      final blockSize = math.max(25, ((resized.cols ~/ 20) | 1));
+      // 2B Pencil Pipeline (frozen Part C constants): Grayscale -> CLAHE
+      // -> GaussianBlur -> AdaptiveThreshold(block ~ w/20, C=12).
+      // Every path below warps/resizes to the same canonical
+      // 1000x1400 (dstW x dstH) before any bubble is scored.
+      final blockSize = math.max(
+        adaptiveThresholdMinBlockSize,
+        ((resized.cols ~/ adaptiveThresholdBlockDivisor) | 1),
+      );
       gray = cv.cvtColor(resized, cv.COLOR_BGR2GRAY);
-      clahe = cv.CLAHE.create(2.5, (8, 8));
+      clahe = cv.CLAHE.create(
+        claheClipLimit,
+        (claheTileGridSize, claheTileGridSize),
+      );
       claheMat = clahe.apply(gray);
-      blurred = cv.gaussianBlur(claheMat, (5, 5), 0);
+      blurred = cv.gaussianBlur(
+        claheMat,
+        (gaussianBlurKernelSize, gaussianBlurKernelSize),
+        0,
+      );
       thresh = cv.adaptiveThreshold(
         blurred,
         255,
         cv.ADAPTIVE_THRESH_GAUSSIAN_C,
         cv.THRESH_BINARY_INV,
         blockSize,
-        12,
+        adaptiveThresholdC,
       );
 
       const dstW = LjkGridLayout.canonicalWidth;
@@ -1447,12 +1651,17 @@ class OmrProcessorService {
       }
 
       final (_, annotatedBytes) = cv.imencode('.jpg', warpedColor);
+      final warpPath = usedContourWarp
+          ? warpPathPerspective
+          : (usedSheetRectify ? warpPathHomography : warpPathResize);
       return OmrProcessingResult(
         evaluation: evaluation,
         annotatedImageBytes: annotatedBytes,
         cleanWarpedImageBytes: cleanWarpedBytes,
         usedPerspectiveWarp: usedWarp,
         usedOpenCv: true,
+        warpPath: warpPath,
+        engineFallback: false,
         effectiveLayout: effectiveLayout,
         alignedCells: cells,
       );
@@ -1537,6 +1746,7 @@ class OmrProcessorService {
     required PackageAnswerKey answerKey,
     required LayoutConfig layoutConfig,
     required double fillThreshold,
+    bool engineFallback = false,
   }) {
     var decoded = img.decodeImage(imageBytes);
     if (decoded == null) {
@@ -1550,8 +1760,14 @@ class OmrProcessorService {
     final w = decoded.width;
     final h = decoded.height;
 
-    // 2B Pencil Pipeline: Grayscale -> Local CLAHE contrast stretch -> Blur -> AdaptiveThreshold(block ~ w/20, C=12)
-    final blockSize = math.max(25, ((w ~/ 20) | 1));
+    // 2B Pencil Pipeline (frozen Part C constants): Grayscale -> Local
+    // CLAHE contrast stretch -> Blur -> AdaptiveThreshold(block ~ w/20,
+    // C=12). Warps/resizes to the same canonical 1000x1400 (dstW x dstH)
+    // as the OpenCV path before any bubble is scored.
+    final blockSize = math.max(
+      adaptiveThresholdMinBlockSize,
+      ((w ~/ adaptiveThresholdBlockDivisor) | 1),
+    );
     final gray = extractLuminance(decoded);
     final stretched = applyLocalContrastStretchClahe(gray, w, h);
     final blurred = gaussianBlur3x3(stretched, w, h);
@@ -1560,7 +1776,7 @@ class OmrProcessorService {
       w,
       h,
       blockSize: blockSize,
-      c: 12,
+      c: adaptiveThresholdC,
     );
 
     const dstW = LjkGridLayout.canonicalWidth;
@@ -1655,6 +1871,8 @@ class OmrProcessorService {
       cleanWarpedImageBytes: cleanWarpedBytes,
       usedPerspectiveWarp: usedBoxCrop,
       usedOpenCv: false,
+      warpPath: warpPathPureDart,
+      engineFallback: engineFallback,
       effectiveLayout: effectiveLayout,
       alignedCells: cells,
     );
@@ -1806,8 +2024,8 @@ class OmrProcessorService {
     Uint8List gray,
     int w,
     int h, {
-    int tilesX = 8,
-    int tilesY = 8,
+    int tilesX = claheTileGridSize,
+    int tilesY = claheTileGridSize,
   }) {
     final out = Uint8List(gray.length);
     final tileW = math.max(1, (w / tilesX).ceil());
@@ -1984,8 +2202,8 @@ class OmrProcessorService {
     Uint8List gray,
     int w,
     int h, {
-    int blockSize = 31,
-    int c = 12,
+    int blockSize = adaptiveThresholdBlockSize,
+    int c = adaptiveThresholdC,
   }) {
     final integral = Int32List((w + 1) * (h + 1));
     for (var y = 1; y <= h; y++) {

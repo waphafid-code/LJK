@@ -33,23 +33,193 @@ class StorageService {
   final Future<Directory> Function() _directoryProvider;
   final AssetBundle _assetBundle;
 
+  /// Indonesian, human-readable headers for the per-student CSV section.
+  /// Columns: No, ID, Nama, Kelas, Paket, Benar Total, Salah Total,
+  /// Kosong / Perlu Cek, Benar per tipe (PG Biasa, PG Kompleks, B/S,
+  /// Menjodohkan), Nilai (0-100).
   static const List<String> csvHeaders = <String>[
-    'No_Urut',
+    'No',
+    'ID',
+    'Nama',
     'Kelas',
-    'No_Absen',
-    'Nama_Siswa',
-    'Paket_Soal',
-    'PG_Biasa_Benar',
-    'PG_Biasa_Salah',
-    'PG_Kompleks_Benar',
-    'PG_Kompleks_Salah',
-    'BS_Benar',
-    'BS_Salah',
-    'Menjodohkan_Benar',
-    'Menjodohkan_Salah',
-    'Total_Benar',
-    'Total_Salah',
+    'Paket',
+    'Benar Total',
+    'Salah Total',
+    'Kosong / Perlu Cek',
+    'Benar PG Biasa',
+    'Benar PG Kompleks',
+    'Benar B/S',
+    'Benar Menjodohkan',
+    'Nilai',
   ];
+
+  /// Headers for the "REKAP PER SOAL" section appended to the same CSV.
+  static const List<String> csvPerQuestionHeaders = <String>[
+    'Nomor Soal',
+    'Tipe Soal',
+    'Kunci Tipe A',
+    'Kunci Tipe B',
+    'Jumlah Benar',
+    'Jumlah Salah',
+    'Jumlah Kosong / Perlu Cek',
+    'Jumlah Siswa',
+    '% Benar',
+  ];
+
+  /// Formats [dt] as `dd/MM/yyyy HH:mm` (no `intl` dependency).
+  static String formatExportDateTime(DateTime dt) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${two(dt.day)}/${two(dt.month)}/${dt.year} '
+        '${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  /// Number of questions left blank, multi-marked, or flagged for review
+  /// for one student (summed across all four sections).
+  static int blankOrNeedsCheckCount(ScanResult result) {
+    var total = 0;
+    for (final section in <SectionScore>[
+      result.pgBiasa,
+      result.pgKompleks,
+      result.benarSalah,
+      result.menjodohkan,
+    ]) {
+      total += section.blank + section.multiMarked + section.needsCheck;
+    }
+    return total;
+  }
+
+  /// Score as a percentage (0-100) of the questions actually graded for
+  /// this student (`totalBenar` / graded questions). Returns 0 when
+  /// nothing was graded.
+  static double scorePercent(ScanResult result) {
+    var graded = 0;
+    for (final section in <SectionScore>[
+      result.pgBiasa,
+      result.pgKompleks,
+      result.benarSalah,
+      result.menjodohkan,
+    ]) {
+      graded += section.correct +
+          section.wrong +
+          section.blank +
+          section.multiMarked +
+          section.needsCheck;
+    }
+    if (graded == 0) return 0;
+    return result.totalBenar / graded * 100;
+  }
+
+  /// Builds the per-question recap (one row per question number) from the
+  /// stored [ScanResult.details].
+  ///
+  /// Counts only students who actually have a detail for that question
+  /// number, so `totalStudents` is the denominator for `% Benar`. The
+  /// answer key for each package is read from the stored details'
+  /// `expectedOptions` first (the key that really graded the sheet) and
+  /// falls back to [answerKeys] (defaults when omitted) for questions
+  /// nobody answered.
+  static List<QuestionRecapRow> buildQuestionRecap({
+    required Map<String, ScanResult> resultsById,
+    AnswerKeyConfig? answerKeys,
+  }) {
+    final keys = answerKeys ?? AnswerKeyConfig.defaults();
+
+    QuestionType typeForNumber(int number) {
+      final pgBiasaCount = keys.tipeA.pgBiasa.length;
+      final kompleksCount = keys.tipeA.pgKompleks.length;
+      final bsCount = keys.tipeA.benarSalah.length;
+      if (number <= pgBiasaCount) return QuestionType.pgBiasa;
+      if (number <= pgBiasaCount + kompleksCount) {
+        return QuestionType.pgKompleks;
+      }
+      if (number <= pgBiasaCount + kompleksCount + bsCount) {
+        return QuestionType.benarSalah;
+      }
+      return QuestionType.menjodohkan;
+    }
+
+    String defaultKey(PackageAnswerKey pkg, int number) {
+      final pgBiasaCount = pkg.pgBiasa.length;
+      final kompleksCount = pkg.pgKompleks.length;
+      final bsCount = pkg.benarSalah.length;
+      if (number <= pgBiasaCount) return pkg.pgBiasa[number - 1];
+      if (number <= pgBiasaCount + kompleksCount) {
+        final set = pkg.pgKompleks[number - pgBiasaCount - 1];
+        return (set.toList()..sort()).join(',');
+      }
+      if (number <= pgBiasaCount + kompleksCount + bsCount) {
+        return pkg.benarSalah[number - pgBiasaCount - kompleksCount - 1];
+      }
+      final idx = number - pgBiasaCount - kompleksCount - bsCount - 1;
+      if (idx < 0 || idx >= pkg.menjodohkan.length) return '-';
+      return pkg.menjodohkan[idx];
+    }
+
+    String formatKey(Set<String> options) {
+      if (options.isEmpty) return '-';
+      return (options.toList()..sort()).join(',');
+    }
+
+    // Group details per question number, remembering each student's package
+    // so the stored key can be split back into Tipe A / Tipe B.
+    final detailsByNumber = <int, List<QuestionDetailResult>>{};
+    final storedKeyByNumberPackage =
+        <int, Map<ExamPackage, Set<String>>>{};
+    var maxNumber =
+        keys.tipeA.totalQuestions > keys.tipeB.totalQuestions
+            ? keys.tipeA.totalQuestions
+            : keys.tipeB.totalQuestions;
+    for (final result in resultsById.values) {
+      for (final detail in result.details) {
+        (detailsByNumber[detail.number] ??= <QuestionDetailResult>[])
+            .add(detail);
+        (storedKeyByNumberPackage[detail.number] ??=
+                <ExamPackage, Set<String>>{})
+            .putIfAbsent(result.packageType, () => detail.expectedOptions);
+        if (detail.number > maxNumber) maxNumber = detail.number;
+      }
+    }
+
+    final rows = <QuestionRecapRow>[];
+    for (var number = 1; number <= maxNumber; number++) {
+      final details = detailsByNumber[number] ?? const <QuestionDetailResult>[];
+      var correct = 0;
+      var wrong = 0;
+      var blankOrNeedsCheck = 0;
+      var type = typeForNumber(number);
+      for (final detail in details) {
+        type = detail.type;
+        switch (detail.status) {
+          case AnswerStatus.correct:
+            correct++;
+          case AnswerStatus.wrong:
+            wrong++;
+          case AnswerStatus.blank:
+          case AnswerStatus.multiMarked:
+          case AnswerStatus.needsCheck:
+            blankOrNeedsCheck++;
+        }
+      }
+      final storedKeys = storedKeyByNumberPackage[number];
+      rows.add(
+        QuestionRecapRow(
+          number: number,
+          type: type,
+          keyA: storedKeys?[ExamPackage.tipeA] != null
+              ? formatKey(storedKeys![ExamPackage.tipeA]!)
+              : defaultKey(keys.tipeA, number),
+          keyB: storedKeys?[ExamPackage.tipeB] != null
+              ? formatKey(storedKeys![ExamPackage.tipeB]!)
+              : defaultKey(keys.tipeB, number),
+          correct: correct,
+          wrong: wrong,
+          blankOrNeedsCheck: blankOrNeedsCheck,
+          totalStudents: details.length,
+        ),
+      );
+    }
+    return rows;
+  }
 
   static const List<String> excelHeaders = <String>[
     'No',
@@ -352,14 +522,50 @@ class StorageService {
     }
   }
 
-  /// Builds CSV rows and encodes with UTF-8 BOM for Excel compatibility.
+  /// Builds the readable CSV export (UTF-8 BOM for Excel compatibility).
+  ///
+  /// Layout (comma-delimited, fields quoted when they contain a comma):
+  /// 1. Title block: report title, school, export date, classes covered,
+  ///    scanned count — one title row each, then a blank separator row.
+  /// 2. Per-student section: one row per student with Indonesian headers
+  ///    ([csvHeaders]): No, ID, Nama, Kelas, Paket, Benar Total,
+  ///    Salah Total, Kosong / Perlu Cek, Benar per tipe, Nilai (0-100).
+  /// 3. "REKAP PER SOAL" section: one row per question (1-35) with
+  ///    [csvPerQuestionHeaders], counts computed from the stored
+  ///    [ScanResult.details] via [buildQuestionRecap].
+  ///
+  /// When [answerKeys] is omitted the default answer keys are used as the
+  /// fallback for questions nobody answered; keys for answered questions
+  /// always come from the stored scan details.
   String buildCsvContent({
     required List<Student> students,
     required Map<String, ScanResult> resultsById,
     bool includeUnscanned = false,
+    AnswerKeyConfig? answerKeys,
+    DateTime? exportedAt,
   }) {
     final sortedStudents = List<Student>.from(students)..sort();
-    final rows = <List<dynamic>>[csvHeaders];
+    final scannedCount =
+        sortedStudents.where((s) => resultsById.containsKey(s.id)).length;
+    final classes = sortedStudents.map((s) => s.kelas).toSet().toList()
+      ..sort();
+    final now = exportedAt ?? DateTime.now();
+
+    final rows = <List<dynamic>>[
+      <dynamic>['Rekap Hasil Koreksi LJK'],
+      <dynamic>['UAS Informatika - SMAN 4 Padang'],
+      <dynamic>['Tanggal Export', formatExportDateTime(now)],
+      <dynamic>[
+        'Kelas',
+        classes.isEmpty ? '-' : classes.join(', '),
+      ],
+      <dynamic>[
+        'Jumlah Siswa Discan',
+        '$scannedCount dari ${sortedStudents.length}',
+      ],
+      <dynamic>[],
+      csvHeaders,
+    ];
 
     var rowIndex = 1;
     for (final student in sortedStudents) {
@@ -368,12 +574,10 @@ class StorageService {
         if (!includeUnscanned) continue;
         rows.add(<dynamic>[
           rowIndex++,
-          student.kelas,
-          student.noAbsen,
+          student.id,
           student.nama,
+          student.kelas,
           'BELUM',
-          '',
-          '',
           '',
           '',
           '',
@@ -386,22 +590,42 @@ class StorageService {
       } else {
         rows.add(<dynamic>[
           rowIndex++,
-          student.kelas,
-          student.noAbsen,
+          student.id,
           student.nama,
+          student.kelas,
           result.packageType.label,
-          result.pgBiasa.correct,
-          result.pgBiasa.wrong,
-          result.pgKompleks.correct,
-          result.pgKompleks.wrong,
-          result.benarSalah.correct,
-          result.benarSalah.wrong,
-          result.menjodohkan.correct,
-          result.menjodohkan.wrong,
           result.totalBenar,
           result.totalSalah,
+          blankOrNeedsCheckCount(result),
+          result.pgBiasa.correct,
+          result.pgKompleks.correct,
+          result.benarSalah.correct,
+          result.menjodohkan.correct,
+          scorePercent(result).toStringAsFixed(1),
         ]);
       }
+    }
+
+    // Second section in the same file: per-question recap.
+    final recap = buildQuestionRecap(
+      resultsById: resultsById,
+      answerKeys: answerKeys,
+    );
+    rows.add(<dynamic>[]);
+    rows.add(<dynamic>['REKAP PER SOAL']);
+    rows.add(csvPerQuestionHeaders);
+    for (final row in recap) {
+      rows.add(<dynamic>[
+        row.number,
+        row.type.shortLabel,
+        row.keyA,
+        row.keyB,
+        row.correct,
+        row.wrong,
+        row.blankOrNeedsCheck,
+        row.totalStudents,
+        row.percentCorrect.toStringAsFixed(1),
+      ]);
     }
 
     final codec = Csv(
@@ -417,11 +641,13 @@ class StorageService {
     required List<Student> students,
     required Map<String, ScanResult> resultsById,
     bool includeUnscanned = false,
+    AnswerKeyConfig? answerKeys,
   }) async {
     final content = buildCsvContent(
       students: students,
       resultsById: resultsById,
       includeUnscanned: includeUnscanned,
+      answerKeys: answerKeys,
     );
     final file = await _resolveFile(exportCsvFileName);
     await _atomicWriteString(file, content);
@@ -580,4 +806,54 @@ class StorageService {
       await tmp.rename(target.path);
     }
   }
+}
+
+/// One row of the "REKAP PER SOAL" section: aggregated counts for a single
+/// question number across all scanned students.
+///
+/// Shared by the CSV export ([StorageService.buildQuestionRecap]) and the
+/// PDF export (`PdfExportService`) so both reports always agree.
+class QuestionRecapRow {
+  const QuestionRecapRow({
+    required this.number,
+    required this.type,
+    required this.keyA,
+    required this.keyB,
+    required this.correct,
+    required this.wrong,
+    required this.blankOrNeedsCheck,
+    required this.totalStudents,
+  });
+
+  /// Question number (1-35).
+  final int number;
+
+  /// Question type (PG Biasa, PG Kompleks, Benar/Salah, Menjodohkan).
+  final QuestionType type;
+
+  /// Answer key for Tipe A (`-` when unknown). Multi-option keys are
+  /// comma-joined, e.g. `A,C,E`.
+  final String keyA;
+
+  /// Answer key for Tipe B.
+  final String keyB;
+
+  /// Students who answered this question correctly.
+  final int correct;
+
+  /// Students who answered this question wrongly.
+  final int wrong;
+
+  /// Students who left it blank, marked several options, or were flagged
+  /// for manual review.
+  final int blankOrNeedsCheck;
+
+  /// Students who have a stored detail for this question (the denominator
+  /// for [percentCorrect]).
+  final int totalStudents;
+
+  /// Percentage of [totalStudents] who answered correctly (0 when nobody
+  /// answered this question).
+  double get percentCorrect =>
+      totalStudents == 0 ? 0 : correct / totalStudents * 100;
 }

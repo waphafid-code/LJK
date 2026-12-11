@@ -302,6 +302,16 @@ class AnswerKeyConfig {
   /// The answer key itself is unaffected by this value.
   final double fillThreshold;
 
+  /// Single choke point mapping a package to its answer key. The mapping
+  /// is fixed and must never be inverted: Type A ALWAYS grades with
+  /// [tipeA] and Type B ALWAYS grades with [tipeB] — in initial grading,
+  /// in re-grading after a manual toggle change, and in re-grading after
+  /// a detected-package change. Every grading path in the app
+  /// (`AppStateProvider.processCapturedImage`, `reprocessForPackage`,
+  /// `reannotateManualEdits`, `OmrProcessorService.processImage`) must go
+  /// through this method rather than indexing `tipeA`/`tipeB` directly,
+  /// so a future swap can only happen here and is covered by
+  /// `test/package_swap_test.dart`.
   PackageAnswerKey forPackage(ExamPackage pkg) =>
       pkg == ExamPackage.tipeA ? tipeA : tipeB;
 

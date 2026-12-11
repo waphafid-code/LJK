@@ -71,6 +71,11 @@ class QuestionDetailResult {
       'expected_options': expectedOptions.toList()..sort(),
       'status': status.name,
       'needs_check': needsCheck,
+      // Part C: fill ratios round-trip (keys sorted so serialisation is
+      // deterministic — the same detail always encodes the same JSON).
+      'fill_ratios': <String, double>{
+        for (final k in fillRatios.keys.toList()..sort()) k: fillRatios[k]!,
+      },
     };
   }
 
@@ -94,6 +99,8 @@ class QuestionDetailResult {
       status: status,
       needsCheck: (json['needs_check'] as bool?) ??
           (status == AnswerStatus.needsCheck),
+      fillRatios: ((json['fill_ratios'] as Map?) ?? const {})
+          .map((k, v) => MapEntry(k.toString(), (v as num).toDouble())),
     );
   }
 }
@@ -152,6 +159,11 @@ class ScanResult implements Comparable<ScanResult> {
     required this.scannedAt,
     this.ocrConfidence = 1.0,
     this.details = const <QuestionDetailResult>[],
+    this.usedOpenCv = true,
+    this.warpPath = 'unknown',
+    this.engineFallback = false,
+    this.previousScore,
+    this.previousScannedAt,
   });
 
   final String studentId;
@@ -166,6 +178,23 @@ class ScanResult implements Comparable<ScanResult> {
   final DateTime scannedAt;
   final double ocrConfidence;
   final List<QuestionDetailResult> details;
+
+  /// Part C audit trail, copied from the [OmrProcessingResult] that
+  /// produced this scan: which engine graded the sheet and which warp
+  /// path its geometry took. [warpPath] is one of 'perspective' |
+  /// 'homography' | 'resize' | 'pure-dart' | 'unknown'.
+  /// [engineFallback] is true when OpenCV failed and the Pure Dart engine
+  /// graded the sheet instead — such scans must be flagged for review,
+  /// never silently treated as identical to an OpenCV scan.
+  final bool usedOpenCv;
+  final String warpPath;
+  final bool engineFallback;
+
+  /// Previous scan of the same sheet, when this is a re-scan: the earlier
+  /// score and time, so a re-scan can be audited against the first scan
+  /// instead of silently overwriting it.
+  final int? previousScore;
+  final DateTime? previousScannedAt;
 
   int get totalBenar =>
       pgBiasa.correct +
@@ -191,6 +220,11 @@ class ScanResult implements Comparable<ScanResult> {
     DateTime? scannedAt,
     double? ocrConfidence,
     List<QuestionDetailResult>? details,
+    bool? usedOpenCv,
+    String? warpPath,
+    bool? engineFallback,
+    int? previousScore,
+    DateTime? previousScannedAt,
   }) {
     return ScanResult(
       studentId: student?.id ?? studentId,
@@ -205,6 +239,11 @@ class ScanResult implements Comparable<ScanResult> {
       scannedAt: scannedAt ?? this.scannedAt,
       ocrConfidence: ocrConfidence ?? this.ocrConfidence,
       details: details ?? this.details,
+      usedOpenCv: usedOpenCv ?? this.usedOpenCv,
+      warpPath: warpPath ?? this.warpPath,
+      engineFallback: engineFallback ?? this.engineFallback,
+      previousScore: previousScore ?? this.previousScore,
+      previousScannedAt: previousScannedAt ?? this.previousScannedAt,
     );
   }
 
@@ -234,6 +273,12 @@ class ScanResult implements Comparable<ScanResult> {
       'total_salah': totalSalah,
       'scanned_at': scannedAt.toIso8601String(),
       'ocr_confidence': ocrConfidence,
+      'used_opencv': usedOpenCv,
+      'warp_path': warpPath,
+      'engine_fallback': engineFallback,
+      if (previousScore != null) 'previous_score': previousScore,
+      if (previousScannedAt != null)
+        'previous_scanned_at': previousScannedAt!.toIso8601String(),
       if (details.isNotEmpty)
         'details': details.map((d) => d.toJson()).toList(),
     };
@@ -261,6 +306,12 @@ class ScanResult implements Comparable<ScanResult> {
       scannedAt: DateTime.tryParse(json['scanned_at'] as String? ?? '') ??
           DateTime.now(),
       ocrConfidence: (json['ocr_confidence'] as num?)?.toDouble() ?? 1.0,
+      usedOpenCv: (json['used_opencv'] as bool?) ?? true,
+      warpPath: (json['warp_path'] as String?) ?? 'unknown',
+      engineFallback: (json['engine_fallback'] as bool?) ?? false,
+      previousScore: (json['previous_score'] as num?)?.toInt(),
+      previousScannedAt:
+          DateTime.tryParse(json['previous_scanned_at'] as String? ?? ''),
       details: ((json['details'] as List<dynamic>?) ?? const [])
           .whereType<Map<String, dynamic>>()
           .map(QuestionDetailResult.fromJson)

@@ -24,6 +24,8 @@ class StorageService {
   static const String answerKeysFileName = 'kunci_jawaban.json';
   static const String layoutConfigFileName = 'layout_config.json';
   static const String appPrefsFileName = 'app_prefs.json';
+  static const String learnedCorrectionsFileName =
+      'learned_ocr_corrections.json';
   static const String exportCsvFileName = 'Rekap_Koreksi_LJK_UAS.csv';
   static const String exportExcelFileName =
       'Rekap_UAS_Informatika_216_Siswa.xlsx';
@@ -186,9 +188,27 @@ class StorageService {
   }
 
   /// Saves or overwrites a single [result] in `riwayat_ljk.json` atomically.
+  ///
+  /// Still keyed by `studentId`, but a re-scan no longer silently overwrites:
+  /// when a record already exists for that student, the previous record's
+  /// score ([ScanResult.totalBenar]) and [ScanResult.scannedAt] are copied
+  /// into the new record's `previousScore` / `previousScannedAt` audit
+  /// fields before overwriting, so the last scan is always traceable.
+  /// Per-question `fillRatios` and the warp/engine flags (`usedOpenCv`,
+  /// `warpPath`, `engineFallback`) round-trip through
+  /// [ScanResult.toJson]/[ScanResult.fromJson] (serialisation lives in the
+  /// model); this service passes them through untouched and never strips
+  /// them.
   Future<Map<String, ScanResult>> saveScanResult(ScanResult result) async {
     final current = await loadScanHistory();
-    current[result.studentId] = result;
+    final previous = current[result.studentId];
+    final toSave = previous == null
+        ? result
+        : result.copyWith(
+            previousScore: previous.totalBenar,
+            previousScannedAt: previous.scannedAt,
+          );
+    current[result.studentId] = toSave;
     await _writeHistoryMap(current);
     return _sortedHistoryMap(current);
   }
@@ -204,6 +224,57 @@ class StorageService {
   /// Removes all scan history records atomically.
   Future<void> clearScanHistory() async {
     await _writeHistoryMap(<String, ScanResult>{});
+  }
+
+  /// Loads learned OCR corrections (normalised OCR text -> corrected
+  /// student name) persisted in `learned_ocr_corrections.json`.
+  ///
+  /// Returns an empty map when nothing has been stored yet, and never
+  /// throws on a missing, empty, or corrupt file (returns an empty map).
+  /// Accepts both the wrapped `{'learned_ocr_corrections': {...}}`
+  /// payload written by [saveLearnedCorrections] and a bare flat map,
+  /// and silently skips any non-string values.
+  Future<Map<String, String>> loadLearnedCorrections() async {
+    final file = await _resolveFile(learnedCorrectionsFileName);
+    if (!await file.exists()) {
+      return <String, String>{};
+    }
+
+    try {
+      final raw = await file.readAsString();
+      if (raw.trim().isEmpty) {
+        return <String, String>{};
+      }
+      final decoded = jsonDecode(raw);
+      final Map<String, dynamic>? map;
+      if (decoded is Map<String, dynamic> &&
+          decoded['learned_ocr_corrections'] is Map<String, dynamic>) {
+        map = decoded['learned_ocr_corrections'] as Map<String, dynamic>;
+      } else if (decoded is Map<String, dynamic>) {
+        map = decoded;
+      } else {
+        return <String, String>{};
+      }
+      return <String, String>{
+        for (final entry in map.entries)
+          if (entry.value is String) entry.key: entry.value as String,
+      };
+    } catch (_) {
+      return <String, String>{};
+    }
+  }
+
+  /// Atomically persists [corrections] (normalised OCR text -> corrected
+  /// student name) under the single `learned_ocr_corrections` key in
+  /// `learned_ocr_corrections.json`, replacing any previously stored map.
+  Future<void> saveLearnedCorrections(
+    Map<String, String> corrections,
+  ) async {
+    final file = await _resolveFile(learnedCorrectionsFileName);
+    final payload = const JsonEncoder.withIndent('  ').convert(
+      <String, dynamic>{'learned_ocr_corrections': corrections},
+    );
+    await _atomicWriteString(file, payload);
   }
 
   /// Creates a timestamped JSON backup file containing keys, layout, and scan history.

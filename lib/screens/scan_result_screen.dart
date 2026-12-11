@@ -35,6 +35,12 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
   bool _hasManualEdits = false;
   bool _studentConfirmed = true;
 
+  /// True once the teacher explicitly kept the toggle key on a package
+  /// conflict ("Tetap ..."), dismissing the conflict banner for this sheet.
+  /// The sheet stays graded with the toggle key; the banner does not return
+  /// unless the package is switched again.
+  bool _packageConflictAcknowledged = false;
+
   @override
   void initState() {
     super.initState();
@@ -57,6 +63,12 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
   }
 
   Future<void> _pickStudent() async {
+    // When the sheet's class could not be read, never fall back to a
+    // default class (previously the picker opened on all 216 students,
+    // with X E.1 first in line): the teacher must pick the class first,
+    // then only that class's 36 students are shown.
+    final classUnknown = widget.draft.ocrMatch.detectedClass == null &&
+        _selectedStudent == null;
     final chosen = await StudentPickerSheet.show(
       context,
       students: widget.provider.students,
@@ -66,6 +78,7 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
       initialClass:
           widget.draft.ocrMatch.detectedClass ?? _selectedStudent?.kelas,
       selectedStudentId: _selectedStudent?.id,
+      requireClassFirst: classUnknown,
     );
     if (chosen != null && mounted) {
       setState(() {
@@ -553,8 +566,16 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                // Auto-Detected TIPE SOAL A / B Banner (or switch notification)
-                if (detectedPkg != null && detectedPkg != manualPkg) ...[
+                // Konflik Paket Soal: the sheet's detected package disagrees
+                // with the teacher's manual toggle. The sheet is graded
+                // with the TOGGLE key (never silently re-graded with the
+                // detected key) until the teacher confirms a switch here.
+                // The banner stays visible until the active package equals
+                // the detected package.
+                if (widget.draft.hasPackageConflict &&
+                    detectedPkg != null &&
+                    !_packageConflictAcknowledged &&
+                    _packageType != detectedPkg) ...[
                   Container(
                     margin: const EdgeInsets.only(bottom: 10),
                     padding: const EdgeInsets.symmetric(
@@ -562,64 +583,98 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
                       vertical: 10,
                     ),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFEFF6FF),
+                      color: const Color(0xFFFEF2F2),
                       borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: const Color(0xFF93C5FD)),
+                      border: Border.all(color: const Color(0xFFFCA5A5)),
                     ),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Icon(
-                          Icons.auto_fix_high_rounded,
-                          color: Color(0xFF1D4ED8),
-                          size: 20,
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Paket Otomatis Disesuaikan: TIPE SOAL ${detectedPkg.shortCode}',
-                                style: const TextStyle(
+                        const Row(
+                          children: [
+                            Icon(
+                              Icons.warning_amber_rounded,
+                              color: Color(0xFFDC2626),
+                              size: 20,
+                            ),
+                            SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                'Konflik Paket Soal',
+                                style: TextStyle(
                                   fontWeight: FontWeight.w800,
-                                  fontSize: 12.5,
-                                  color: Color(0xFF1E3A8A),
+                                  fontSize: 13,
+                                  color: Color(0xFF991B1B),
                                 ),
                               ),
-                              const SizedBox(height: 2),
-                              Text(
-                                'LJK terbaca ${detectedPkg.label} (sebelumnya ${manualPkg.label}). Kunci jawaban otomatis mengikuti ${detectedPkg.label}.',
-                                style: const TextStyle(
-                                  fontSize: 11.5,
-                                  color: Color(0xFF1E40AF),
-                                ),
-                              ),
-                            ],
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'Toggle: ${manualPkg.label} — Terdeteksi: ${detectedPkg.label}. '
+                          'Hasil ini dikoreksi dengan kunci ${manualPkg.label} '
+                          '(toggle Anda). Periksa paket soal pada lembar sebelum mengganti kunci.',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Color(0xFF7F1D1D),
                           ),
                         ),
-                        if (_packageType != manualPkg) ...[
-                          const SizedBox(width: 8),
-                          OutlinedButton(
-                            onPressed: () => _switchPackage(manualPkg),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: const Color(0xFF1E3A8A),
-                              side: const BorderSide(color: Color(0xFF93C5FD)),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 8,
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: FilledButton(
+                                onPressed: () =>
+                                    _switchPackage(detectedPkg),
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: const Color(0xFFDC2626),
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 10,
+                                  ),
+                                ),
+                                child: Text(
+                                  'Gunakan ${detectedPkg.label}',
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
                               ),
-                              minimumSize: const Size(0, 38),
                             ),
-                            child: Text(
-                              'Gunakan ${manualPkg.label}',
-                              style: const TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: OutlinedButton(
+                                onPressed: () {
+                                  // Keep the toggle key: the sheet is
+                                  // already graded with it, so there is
+                                  // nothing to re-grade — just dismiss the
+                                  // banner for this sheet.
+                                  setState(() {
+                                    _packageConflictAcknowledged = true;
+                                  });
+                                },
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor:
+                                      const Color(0xFF991B1B),
+                                  side: const BorderSide(
+                                    color: Color(0xFFFCA5A5),
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 10,
+                                  ),
+                                ),
+                                child: Text(
+                                  'Tetap ${manualPkg.label}',
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ],
                     ),
                   ),
@@ -1423,7 +1478,7 @@ class _UnknownIdentityCard extends StatelessWidget {
           Text(
             detectedClass != null
                 ? 'Kelas terdeteksi: $detectedClass. Ketuk salah satu kandidat di bawah ini.'
-                : 'Kelas tidak terdeteksi. Ketuk salah satu kandidat di bawah ini.',
+                : 'Kelas tidak teridentifikasi — pilih kelas dulu.',
             style: const TextStyle(
               fontSize: 12,
               color: Color(0xFF7F1D1D),

@@ -66,9 +66,21 @@ class PendingScanDraft {
 
   bool get isPackageAutoDetected => detectedSheetPackage != null;
 
-  bool get wasPackageAutoAdjusted =>
+  /// True when the sheet's detected package disagrees with the teacher's
+  /// manual toggle. Grading NEVER follows the detected package silently:
+  /// [packageType] stays on the manual toggle until the teacher confirms
+  /// the switch on the result screen (see `ScanResultScreen` conflict
+  /// banner). Previously this disagreement silently re-graded the sheet
+  /// with the detected key and flipped the global toggle, so a Type A
+  /// sheet was graded with the Type B key and vice versa.
+  bool get hasPackageConflict =>
       detectedSheetPackage != null &&
       detectedSheetPackage != manualTogglePackage;
+
+  /// Legacy alias of [hasPackageConflict], kept for API compatibility.
+  /// No automatic adjustment happens anymore: a disagreement is only
+  /// flagged for teacher confirmation, never applied silently.
+  bool get wasPackageAutoAdjusted => hasPackageConflict;
 
   // ---- OCR decision log: raw text, top-3 candidates + scores, margin, class ----
 
@@ -303,8 +315,11 @@ class AppStateProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Processes a captured LJK photo inside a background Isolate (OMR) + ML Kit (OCR),
-  /// automatically switching the active answer key when TIPE SOAL A/B is detected.
+  /// Processes a captured LJK photo inside a background Isolate (OMR) + ML Kit (OCR).
+  /// The sheet is always graded with the teacher's manual toggle key; a
+  /// detected package that disagrees is reported as a conflict on the
+  /// draft ([PendingScanDraft.hasPackageConflict]) and never switches the
+  /// active answer key silently.
   Future<PendingScanDraft> processCapturedImage(Uint8List imageBytes) async {
     _isProcessingScan = true;
     _processingStep = 1;
@@ -313,7 +328,7 @@ class AppStateProvider extends ChangeNotifier {
 
     try {
       final manualPackage = _activePackage;
-      var omrResult = await _omrProcessorService.processImage(
+      final omrResult = await _omrProcessorService.processImage(
         imageBytes: imageBytes,
         answerKey: _answerKeyConfig.forPackage(manualPackage),
         layoutConfig: _layoutConfig,
@@ -352,18 +367,22 @@ class AppStateProvider extends ChangeNotifier {
       }
 
       final detectedPkg = ocrMatch.detectedPackage;
-      final resolvedPackage = detectedPkg ?? manualPackage;
+      // ANTI-SWAP: the teacher's manual toggle is authoritative. Even when
+      // the sheet's detected package disagrees, the sheet is graded with
+      // the toggle key and [_activePackage] is NOT mutated: a misread
+      // package label (or a stack scanned under the wrong toggle) used to
+      // silently re-grade the sheet with the other key — a Type A sheet
+      // graded with the Type B key and vice versa — and flip the toggle
+      // for every following scan. The disagreement is only surfaced as
+      // [PendingScanDraft.hasPackageConflict]; the teacher confirms any
+      // switch on the result screen, which re-grades via
+      // [reprocessForPackage] with the confirmed package.
+      final resolvedPackage = manualPackage;
       if (detectedPkg != null && detectedPkg != manualPackage) {
         _updateProcessingStage(
           3,
-          'Menyesuaikan kunci ${resolvedPackage.label}...',
-        );
-        _activePackage = resolvedPackage;
-        omrResult = await _omrProcessorService.processImage(
-          imageBytes: imageBytes,
-          answerKey: _answerKeyConfig.forPackage(resolvedPackage),
-          layoutConfig: _layoutConfig,
-          fillThreshold: _answerKeyConfig.fillThreshold,
+          'Konflik paket: toggle ${manualPackage.label}, '
+          'terdeteksi ${detectedPkg.label} — menunggu konfirmasi guru...',
         );
       } else {
         _updateProcessingStage(3, 'Menghitung skor LJK...');
@@ -405,6 +424,11 @@ class AppStateProvider extends ChangeNotifier {
   }
 
   /// Re-evaluates a captured sheet when the teacher switches package manually.
+  /// This is the ONLY path that re-grades with a different key, and it runs
+  /// only after an explicit teacher action (conflict-banner confirmation or
+  /// the package toggle on the result screen). [package] always selects
+  /// its own key via [AnswerKeyConfig.forPackage]: Type A always uses
+  /// `tipeA`, Type B always uses `tipeB`.
   Future<OmrProcessingResult> reprocessForPackage(
     Uint8List imageBytes,
     ExamPackage package,

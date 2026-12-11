@@ -7,10 +7,12 @@ import '../models/answer_key_model.dart';
 import '../models/scan_result_model.dart';
 import '../models/student_model.dart';
 import '../providers/app_state_provider.dart';
+import '../services/pdf_export_service.dart';
 import '../widgets/question_breakdown_card.dart';
 
 /// Displays 216-student progress, class/status/search filters, JSON backup/restore,
-/// 6-sheet Excel (.xlsx) export, and combined UTF-8 BOM CSV export via `share_plus`.
+/// 6-sheet Excel (.xlsx) export, combined UTF-8 BOM CSV export, and recap PDF
+/// export via `share_plus`.
 class RecapScreen extends StatefulWidget {
   const RecapScreen({
     super.key,
@@ -130,6 +132,80 @@ class _RecapScreenState extends State<RecapScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('Gagal export CSV: $e'),
+          backgroundColor: const Color(0xFFEF4444),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isExporting = false);
+      }
+    }
+  }
+
+  Future<void> _exportPdf() async {
+    if (_isExporting) return;
+
+    final scannedCount = widget.provider.scannedCount;
+    if (scannedCount == 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Belum ada data LJK yang discan untuk diexport.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+
+    final includeUnscanned = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Export PDF (.pdf)'),
+        content: Text(
+          'Terdapat $scannedCount dari ${widget.provider.totalStudents} siswa yang sudah discan. '
+          'Pilih baris untuk file Rekap_Koreksi_LJK_UAS.pdf:',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(null),
+            child: const Text('Batal'),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Hanya Sudah Discan'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF0F172A),
+            ),
+            child: const Text('Semua 216 Siswa'),
+          ),
+        ],
+      ),
+    );
+    if (includeUnscanned == null) return;
+
+    setState(() => _isExporting = true);
+    try {
+      final file = await PdfExportService().exportPdfFile(
+        students: widget.provider.students,
+        resultsById: widget.provider.scanHistory,
+        answerKeys: widget.provider.answerKeyConfig,
+        includeUnscanned: includeUnscanned,
+      );
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [XFile(file.path, mimeType: 'application/pdf')],
+          subject: 'Rekap Koreksi LJK UAS SMAN 4 Padang (PDF)',
+          text:
+              'Rekap koreksi LJK UAS (${widget.provider.scannedCount}/${widget.provider.totalStudents} siswa).',
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Gagal export PDF: $e'),
           backgroundColor: const Color(0xFFEF4444),
         ),
       );
@@ -464,9 +540,10 @@ class _RecapScreenState extends State<RecapScreen> {
             actions: [
               PopupMenuButton<String>(
                 icon: const Icon(Icons.more_vert_rounded),
-                tooltip: 'Backup, Restore & CSV',
+                tooltip: 'Backup, Restore, CSV & PDF',
                 onSelected: (val) {
                   if (val == 'csv') _exportCsv();
+                  if (val == 'pdf') _exportPdf();
                   if (val == 'backup') _backupJson();
                   if (val == 'restore') _restoreJson();
                 },
@@ -476,6 +553,14 @@ class _RecapScreenState extends State<RecapScreen> {
                     child: ListTile(
                       leading: Icon(Icons.description_outlined),
                       title: Text('Export CSV Gabungan (.csv)'),
+                      dense: true,
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'pdf',
+                    child: ListTile(
+                      leading: Icon(Icons.picture_as_pdf_outlined),
+                      title: Text('Export PDF (.pdf)'),
                       dense: true,
                     ),
                   ),
@@ -586,6 +671,29 @@ class _RecapScreenState extends State<RecapScreen> {
                           ),
                           tooltip: 'Restore JSON',
                           icon: const Icon(Icons.restore_rounded, size: 18),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: _exportPdf,
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: Colors.white,
+                              side: const BorderSide(color: Colors.white30),
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                            ),
+                            icon: const Icon(
+                              Icons.picture_as_pdf_outlined,
+                              size: 16,
+                            ),
+                            label: const Text(
+                              'Export PDF (.pdf)',
+                              style: TextStyle(fontSize: 11.5),
+                            ),
+                          ),
                         ),
                       ],
                     ),

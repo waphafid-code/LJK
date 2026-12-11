@@ -11,6 +11,7 @@ class StudentPickerSheet extends StatefulWidget {
     required this.scanHistory,
     this.initialClass,
     this.selectedStudentId,
+    this.requireClassFirst = false,
   });
 
   final List<Student> students;
@@ -18,12 +19,19 @@ class StudentPickerSheet extends StatefulWidget {
   final String? initialClass;
   final String? selectedStudentId;
 
+  /// When true (sheet class could not be read from the LJK), the teacher
+  /// must pick a class first: no class is pre-selected — never a default
+  /// class such as X E.1 — the student list stays empty until a class chip
+  /// is tapped, and then only that class's 36 students are shown.
+  final bool requireClassFirst;
+
   static Future<Student?> show(
     BuildContext context, {
     required List<Student> students,
     required Map<String, ScanResult> scanHistory,
     String? initialClass,
     String? selectedStudentId,
+    bool requireClassFirst = false,
   }) {
     return showModalBottomSheet<Student>(
       context: context,
@@ -38,6 +46,7 @@ class StudentPickerSheet extends StatefulWidget {
         scanHistory: scanHistory,
         initialClass: initialClass,
         selectedStudentId: selectedStudentId,
+        requireClassFirst: requireClassFirst,
       ),
     );
   }
@@ -48,15 +57,26 @@ class StudentPickerSheet extends StatefulWidget {
 
 class _StudentPickerSheetState extends State<StudentPickerSheet> {
   final TextEditingController _searchController = TextEditingController();
-  late String _selectedClass;
+
+  /// Selected class filter, or null when no class is chosen yet
+  /// ([StudentPickerSheet.requireClassFirst] with an unreadable class).
+  /// Never defaults to a class: an unknown class shows no students until
+  /// the teacher picks one.
+  String? _selectedClass;
 
   @override
   void initState() {
     super.initState();
-    _selectedClass =
-        (widget.initialClass != null && kAllClasses.contains(widget.initialClass))
-            ? widget.initialClass!
-            : 'Semua';
+    if (widget.requireClassFirst &&
+        (widget.initialClass == null ||
+            !kAllClasses.contains(widget.initialClass))) {
+      _selectedClass = null;
+    } else {
+      _selectedClass =
+          (widget.initialClass != null && kAllClasses.contains(widget.initialClass))
+              ? widget.initialClass!
+              : 'Semua';
+    }
   }
 
   @override
@@ -68,17 +88,20 @@ class _StudentPickerSheetState extends State<StudentPickerSheet> {
   @override
   Widget build(BuildContext context) {
     final query = _searchController.text.trim().toUpperCase();
-    final filtered = widget.students.where((s) {
-      if (_selectedClass != 'Semua' && s.kelas != _selectedClass) {
-        return false;
-      }
-      if (query.isNotEmpty) {
-        return s.nama.toUpperCase().contains(query) ||
-            s.noAbsen.toString() == query ||
-            s.kelas.toUpperCase().contains(query);
-      }
-      return true;
-    }).toList();
+    final classUnchosen = _selectedClass == null;
+    final filtered = classUnchosen
+        ? const <Student>[]
+        : widget.students.where((s) {
+            if (_selectedClass != 'Semua' && s.kelas != _selectedClass) {
+              return false;
+            }
+            if (query.isNotEmpty) {
+              return s.nama.toUpperCase().contains(query) ||
+                  s.noAbsen.toString() == query ||
+                  s.kelas.toUpperCase().contains(query);
+            }
+            return true;
+          }).toList();
 
     return DraggableScrollableSheet(
       expand: false,
@@ -149,7 +172,12 @@ class _StudentPickerSheetState extends State<StudentPickerSheet> {
               child: ListView(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 16),
-                children: ['Semua', ...kAllClasses].map((kelas) {
+                // Class-first mode hides 'Semua': the teacher must choose
+                // one class, and then only that class's students are shown.
+                children: (widget.requireClassFirst
+                        ? kAllClasses
+                        : ['Semua', ...kAllClasses])
+                    .map((kelas) {
                   final selected = _selectedClass == kelas;
                   return Padding(
                     padding: const EdgeInsets.only(right: 8),
@@ -162,6 +190,41 @@ class _StudentPickerSheetState extends State<StudentPickerSheet> {
                 }).toList(),
               ),
             ),
+            if (classUnchosen) ...[
+              const SizedBox(height: 10),
+              Container(
+                margin: const EdgeInsets.symmetric(horizontal: 16),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 10,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFFBEB),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: const Color(0xFFFCD34D)),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(
+                      Icons.warning_amber_rounded,
+                      color: Color(0xFFD97706),
+                      size: 20,
+                    ),
+                    SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Kelas tidak teridentifikasi — pilih kelas dulu',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF92400E),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const Divider(height: 16),
             Expanded(
               child: ListView.separated(

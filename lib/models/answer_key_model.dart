@@ -277,14 +277,29 @@ class PackageAnswerKey {
 
 /// Top-level persisted answer key and OMR sensitivity configuration (`kunci_jawaban.json`).
 class AnswerKeyConfig {
+  /// Frozen default fill threshold (0.42). Kept in sync with
+  /// `OmrProcessorService.defaultFillThreshold`; do not change the
+  /// default — a user adjustment is a deliberate, between-batches change
+  /// via [copyWith], never a silent per-scan tweak.
+  static const double defaultFillThreshold = 0.42;
+
   const AnswerKeyConfig({
     required this.tipeA,
     required this.tipeB,
-    this.fillThreshold = 0.42,
+    this.fillThreshold = defaultFillThreshold,
   });
 
   final PackageAnswerKey tipeA;
   final PackageAnswerKey tipeB;
+
+  /// User-adjustable OMR sensitivity (clamped to 0.25..0.65 by [copyWith]
+  /// and [fromJson]).
+  ///
+  /// Freeze rule (Part C): capture this value ONCE per grading batch and
+  /// pass the same value to every `processImage` / `evaluateAnswers`
+  /// call in that batch. It must not change mid-batch: identical marks
+  /// would otherwise grade differently across scans of the same sheet.
+  /// The answer key itself is unaffected by this value.
   final double fillThreshold;
 
   PackageAnswerKey forPackage(ExamPackage pkg) =>
@@ -361,7 +376,7 @@ class AnswerKeyConfig {
   /// Default keys initialized from official SMAN 4 Padang ASAS Ganjil Informatika 2026/2027 keys.
   factory AnswerKeyConfig.defaults() {
     return const AnswerKeyConfig(
-      fillThreshold: 0.42,
+      fillThreshold: defaultFillThreshold,
       tipeA: PackageAnswerKey(
         packageType: ExamPackage.tipeA,
         pgBiasa: <String>[
@@ -444,7 +459,8 @@ class AnswerKeyConfig {
   factory AnswerKeyConfig.fromJson(Map<String, dynamic> json) {
     final defaults = AnswerKeyConfig.defaults();
     return AnswerKeyConfig(
-      fillThreshold: ((json['fill_threshold'] as num?)?.toDouble() ?? 0.42)
+      fillThreshold: ((json['fill_threshold'] as num?)?.toDouble() ??
+              defaultFillThreshold)
           .clamp(0.25, 0.65),
       tipeA: json['tipe_a'] is Map<String, dynamic>
           ? PackageAnswerKey.fromJson(

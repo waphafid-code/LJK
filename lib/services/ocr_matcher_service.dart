@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -9,8 +10,14 @@ import '../models/answer_key_model.dart';
 import '../models/layout_config_model.dart';
 import '../models/student_model.dart';
 import 'omr_processor_service.dart';
+import 'storage_service.dart';
 
 /// Hasil pencocokan identitas siswa (Mode A tulisan tangan 2B atau Mode B grid OMR).
+///
+/// Sejak Part A, [matchedStudent] hanya terisi bila pencocokan lolos
+/// acceptance gate (skor >= 0.68, margin >= 0.08, token gate lolos);
+/// bila tidak lolos, nilainya null dan guru diminta konfirmasi manual
+/// dari [topCandidates]. Tidak ada lagi fallback ke siswa pertama.
 class OcrMatchResult {
   const OcrMatchResult({
     required this.matchedStudent,
@@ -20,6 +27,8 @@ class OcrMatchResult {
     required this.rawOcrText,
     required this.topCandidates,
     this.candidateScores = const <String, double>{},
+    this.classConfidence,
+    this.margin = 0.0,
   });
 
   final Student? matchedStudent;
@@ -30,10 +39,36 @@ class OcrMatchResult {
   final List<Student> topCandidates;
   final Map<String, double> candidateScores;
 
+  /// Confidence deteksi kelas saja (pangsa vote mayoritas di
+  /// recognizeAndMatch; 1.0 untuk satu deteksi eksplisit; null bila
+  /// tidak ada kelas terdeteksi). Terpisah dari [confidence], yaitu
+  /// confidence terhadap kecocokan siswanya.
+  final double? classConfidence;
+
+  /// Selisih skor kandidat terbaik dan kedua (0.0 bila tidak ada
+  /// kandidat kedua yang bisa dipakai).
+  final double margin;
+
   bool get isHighConfidence => matchedStudent != null && confidence >= 0.68;
+
+  /// True bila tidak ada siswa yang cocok otomatis (perlu konfirmasi guru).
+  bool get isUnknown => matchedStudent == null;
 }
 
 class OcrMatcherService {
+  /// Acceptance gates untuk auto-match (Part A, smart identity).
+  static const double kAcceptScore = 0.68;
+  static const double kMinMargin = 0.08;
+  static const double kMinTokenCoverage = 0.60;
+  static const int kMinMatchedTokens = 2;
+
+  /// [StorageService] opsional untuk persistensi koreksi yang dipelajari.
+  /// Bila null, koreksi hanya hidup di memori selama sesi (perilaku lama).
+  OcrMatcherService({StorageService? storageService})
+      : _storageService = storageService;
+
+  final StorageService? _storageService;
+
   static final RegExp _classRegex = RegExp(
     r'(?:10|X)[\s\-\.]*E[\.\-\s:]*([1-6Il\|ZSGBbAQ])(?:\b|(?=\s|$))',
     caseSensitive: false,
@@ -111,13 +146,59 @@ class OcrMatcherService {
     'DESEMBAR',
   };
 
-  /// Menyimpan koreksi manual guru selama sesi scan (teks OCR -> studentId)
+  /// Menyimpan koreksi manual guru (teks OCR -> studentId).
+  /// Kunci adalah teks OCR yang dinormalisasi; hanya kunci dengan
+  /// >= 3 token yang disimpan/dihormati (kunci pendek terlalu ambigu
+  /// untuk mengesampingkan pencocokan fuzzy).
+  /// Salinan in-memory dipakai pencocokan sinkron; bila service ini
+  /// dibuat dengan [StorageService], koreksi juga dipersistensikan lewat
+  /// [StorageService.loadLearnedCorrections] /
+  /// [StorageService.saveLearnedCorrections] (ditambahkan di
+  /// `lib/services/storage_service.dart`) sehingga bertahan antar sesi.
   final Map<String, String> _learnedCorrections = <String, String>{};
+
+  /// Salinan read-only koreksi yang dipelajari sesi ini (untuk tes/debug).
+  Map<String, String> get learnedCorrections =>
+      Map<String, String>.unmodifiable(_learnedCorrections);
 
   void learnManualCorrection(String rawOcrText, String studentId) {
     final key = _normalizeOcrNameTokens(rawOcrText.toUpperCase());
-    if (key.length >= 3) {
+    final tokenCount = key.split(' ').where((t) => t.isNotEmpty).length;
+    if (tokenCount >= 3) {
       _learnedCorrections[key] = studentId;
+      // Fire-and-forget: kegagalan persist tidak boleh menggagalkan scan.
+      unawaited(_persistLearnedCorrections());
+    }
+  }
+
+  /// Memuat koreksi tersimpan ke memori (dipanggil di awal
+  /// [recognizeAndMatch]; no-op bila tidak ada [StorageService]).
+  Future<void> loadLearnedCorrectionsFromStorage() async {
+    final storage = _storageService;
+    if (storage == null) return;
+    try {
+      final loaded = await storage.loadLearnedCorrections();
+      for (final entry in loaded.entries) {
+        final tokenCount =
+            entry.key.split(' ').where((t) => t.isNotEmpty).length;
+        if (tokenCount >= 3 && entry.value.isNotEmpty) {
+          _learnedCorrections[entry.key] = entry.value;
+        }
+      }
+    } catch (_) {
+      // Koreksi tersimpan bersifat bonus; abaikan bila belum tersedia.
+    }
+  }
+
+  Future<void> _persistLearnedCorrections() async {
+    final storage = _storageService;
+    if (storage == null) return;
+    try {
+      await storage.saveLearnedCorrections(
+        Map<String, String>.of(_learnedCorrections),
+      );
+    } catch (_) {
+      // Kegagalan persist tidak boleh menggagalkan pencocokan.
     }
   }
 
@@ -129,6 +210,10 @@ class OcrMatcherService {
     LayoutConfig? layoutConfig,
     Set<String> alreadyScannedIds = const <String>{},
   }) async {
+    // Muat koreksi yang dipelajari di sesi sebelumnya sebelum OCR,
+    // agar koreksi guru langsung berlaku pada scan pertama sesi ini.
+    await loadLearnedCorrectionsFromStorage();
+
     final cfg = layoutConfig ?? LayoutConfig.defaults();
     final namePasses = <String>[];
     final classPasses = <String>[];
@@ -274,13 +359,18 @@ class OcrMatcherService {
       }
     }
 
-    // Deteksi kelas dari semua pass (voting mayoritas)
+    // Deteksi kelas dari semua pass (voting mayoritas). Confidence kelas
+    // adalah pangsa vote mayoritas; vote terbelah (<= 0.5) berarti kelas
+    // tidak yakin dan hard filter tidak diterapkan (lihat
+    // _matchEnsembleInternal).
     final classVotes = <String>[];
     for (final cText in [...classPasses, ...namePasses]) {
       final cls = detectClass(cText);
       if (cls != null) classVotes.add(cls);
     }
-    final detectedClass = _majorityVote(classVotes);
+    final classVote = _majorityVote(classVotes);
+    final detectedClass = classVote.detectedClass;
+    final classConfidence = classVote.confidence;
 
     final detectedPackage =
         detectPackageFromDedicatedBox(packageText) ??
@@ -301,6 +391,7 @@ class OcrMatcherService {
       detectedPackage: detectedPackage,
       students: students,
       alreadyScannedIds: alreadyScannedIds,
+      classConfidence: classConfidence,
     );
   }
 
@@ -423,13 +514,24 @@ class OcrMatcherService {
     );
   }
 
-  String? _majorityVote(List<String> votes) {
-    if (votes.isEmpty) return null;
+  /// Voting mayoritas kelas beserta confidence-nya (pangsa vote pemenang).
+  ({String? detectedClass, double? confidence}) _majorityVote(
+    List<String> votes,
+  ) {
+    if (votes.isEmpty) {
+      return (detectedClass: null, confidence: null);
+    }
     final counts = <String, int>{};
     for (final v in votes) {
       counts[v] = (counts[v] ?? 0) + 1;
     }
-    return counts.entries.reduce((a, b) => a.value >= b.value ? a : b).key;
+    final winner = counts.entries.reduce(
+      (a, b) => a.value >= b.value ? a : b,
+    );
+    return (
+      detectedClass: winner.key,
+      confidence: winner.value / votes.length,
+    );
   }
 
   /// Varian 1: Soft 2.2x upscale + contrast stretch (optimal untuk tulisan pulpen/pensil tegas)
@@ -717,6 +819,9 @@ class OcrMatcherService {
           .where((s) => s.noAbsen == detectedAbsen)
           .toList();
       if (exactList.isNotEmpty) {
+        // Absen unik di dalam satu kelas; bila data ganda, pilih yang
+        // deterministik (kelas, absen, id), bukan posisi di list input.
+        exactList.sort((a, b) => a.compareTo(b));
         final candidate = exactList.first;
         var conf = 0.92;
         if (letters.isNotEmpty) {
@@ -734,8 +839,14 @@ class OcrMatcherService {
           detectedPackage: detectedPackage,
           confidence: conf,
           rawOcrText: gridResult.summaryText,
-          topCandidates: searchPool.take(3).toList(),
+          topCandidates: [candidate],
           candidateScores: <String, double>{candidate.id: conf},
+          // Absen + kelas mengidentifikasi satu siswa secara unik, jadi
+          // ini satu-satunya jalur Mode B yang diterima tanpa margin.
+          // (Mode B dipertahankan untuk revisi formulir mendatang; formulir
+          // saat ini tidak punya absen, jadi jalur ini tidak terpakai.)
+          classConfidence: detectedClass != null ? 1.0 : null,
+          margin: 0.0,
         );
       }
     }
@@ -756,26 +867,42 @@ class OcrMatcherService {
         final score = (math.max(sPrefix, sFull) + absenBoost).clamp(0.0, 1.0);
         scored.add(_ScoredStudent(student, score));
       }
-      scored.sort((a, b) => b.score.compareTo(a.score));
+      // Mode B tidak punya token nama (hanya huruf grid), jadi token gate
+      // tidak berlaku di sini; yang berlaku adalah skor + margin yang sama.
+      scored.sort(_compareScored);
       final top = scored.take(3).toList();
+      final best = top.first;
+      final secondScore = top.length > 1 ? top[1].score : 0.0;
+      final margin = best.score - secondScore;
+      final accepted =
+          best.score >= kAcceptScore && margin >= kMinMargin;
       return OcrMatchResult(
-        matchedStudent: top.first.student,
+        matchedStudent: accepted ? best.student : null,
         detectedClass: detectedClass,
         detectedPackage: detectedPackage,
-        confidence: top.first.score,
+        confidence: best.score,
         rawOcrText: gridResult.summaryText,
         topCandidates: top.map((e) => e.student).toList(),
         candidateScores: {for (final e in top) e.student.id: e.score},
+        classConfidence: detectedClass != null ? 1.0 : null,
+        margin: margin,
       );
     }
 
+    // Grid kosong/tidak terbaca: jangan pernah menebak siswa pertama.
+    // topCandidates hanya daftar konfirmasi manual (urut deterministik),
+    // bukan hasil match.
+    final deterministicPool = [...searchPool]
+      ..sort((a, b) => a.compareTo(b));
     return OcrMatchResult(
-      matchedStudent: searchPool.first,
+      matchedStudent: null,
       detectedClass: detectedClass,
       detectedPackage: detectedPackage,
-      confidence: 0.25,
+      confidence: 0.0,
       rawOcrText: gridResult.summaryText,
-      topCandidates: searchPool.take(3).toList(),
+      topCandidates: deterministicPool.take(3).toList(),
+      classConfidence: detectedClass != null ? 1.0 : null,
+      margin: 0.0,
     );
   }
 
@@ -784,6 +911,7 @@ class OcrMatcherService {
     required String classText,
     String packageText = '',
     required List<Student> students,
+    Set<String> alreadyScannedIds = const <String>{},
   }) {
     final combinedRaw = [nameText.trim(), classText.trim(), packageText.trim()]
         .where((s) => s.isNotEmpty)
@@ -800,20 +928,46 @@ class OcrMatcherService {
       detectedClass: detectedClass,
       detectedPackage: detectedPackage,
       students: students,
+      alreadyScannedIds: alreadyScannedIds,
+      // Kelas dari teks eksplisit (satu sumber, tanpa vote bertentangan).
+      classConfidence: detectedClass != null ? 1.0 : null,
     );
   }
 
-  OcrMatchResult matchFromRawText(String rawOcrText, List<Student> students) {
+  OcrMatchResult matchFromRawText(
+    String rawOcrText,
+    List<Student> students, {
+    Set<String> alreadyScannedIds = const <String>{},
+  }) {
+    final detectedClass = detectClass(rawOcrText);
     return _matchEnsembleInternal(
       rawOcrText: rawOcrText,
       namePasses: [rawOcrText],
-      detectedClass: detectClass(rawOcrText),
+      detectedClass: detectedClass,
       detectedPackage: detectPackage(rawOcrText),
       students: students,
+      alreadyScannedIds: alreadyScannedIds,
+      classConfidence: detectedClass != null ? 1.0 : null,
     );
   }
 
-  /// Pencocokan Ensemble lintas 216 siswa dengan Soft Class Boosting & Session Learning
+  /// Pencocokan Ensemble dengan smart identity (Part A):
+  /// 1. Class-first hard filter — bila kelas terdeteksi dengan cukup yakin,
+  ///    kandidat hanya 36 siswa kelas itu; bila deteksi kelas tidak yakin
+  ///    ([classConfidence] <= 0.5) atau tidak ada kelas, seluruh siswa dicek.
+  /// 2. Token gate — pemenang harus didukung >= 2 token nama yang cocok
+  ///    atau cakupan token >= 60%; satu token/inisial saja tidak pernah cukup.
+  /// 3. Acceptance gate — hanya diterima bila skor >= 0.68 DAN margin
+  ///    terhadap kandidat kedua >= 0.08; selain itu
+  ///    [OcrMatchResult.matchedStudent] bernilai null (tidak pernah
+  ///    fallback ke siswa pertama di list).
+  /// 4. Urutan deterministik — skor desc, lalu [Student.compareTo]
+  ///    (kelas, no absen, id), bukan posisi mentah di list input.
+  /// 5. Tidak ada penalti "sudah discan": [alreadyScannedIds] dipertahankan
+  ///    di signature demi kompatibilitas API, tetapi sengaja tidak dipakai
+  ///    untuk menurunkan skor — scan ulang eksplisit tidak boleh
+  ///    mendemosikan siswa yang benar. Tidak ada mode "next unscanned" di
+  ///    service ini, jadi penalti 0.86 dihapus, bukan dipindah.
   OcrMatchResult _matchEnsembleInternal({
     required String rawOcrText,
     required List<String> namePasses,
@@ -821,6 +975,7 @@ class OcrMatcherService {
     required ExamPackage? detectedPackage,
     required List<Student> students,
     Set<String> alreadyScannedIds = const <String>{},
+    double? classConfidence,
   }) {
     if (students.isEmpty) {
       return OcrMatchResult(
@@ -830,12 +985,19 @@ class OcrMatcherService {
         confidence: 0.0,
         rawOcrText: rawOcrText,
         topCandidates: const <Student>[],
+        classConfidence: classConfidence,
+        margin: 0.0,
       );
     }
 
-    // 1. Cek cache pembelajaran manual pada sesi ini
+    // 1. Cek koreksi manual yang dipelajari (in-memory + persisted).
+    // Hanya kunci dengan >= 3 token yang dihormati — kunci pendek tidak
+    // cukup spesifik untuk mengesampingkan pencocokan fuzzy.
     for (final pass in namePasses) {
       final normKey = _normalizeOcrNameTokens(pass.toUpperCase());
+      final tokenCount =
+          normKey.split(' ').where((t) => t.isNotEmpty).length;
+      if (tokenCount < 3) continue;
       final learnedId = _learnedCorrections[normKey];
       if (learnedId != null) {
         final found = students.where((s) => s.id == learnedId).firstOrNull;
@@ -848,6 +1010,8 @@ class OcrMatcherService {
             rawOcrText: rawOcrText,
             topCandidates: [found],
             candidateScores: {found.id: 0.99},
+            classConfidence: classConfidence,
+            margin: 0.99,
           );
         }
       }
@@ -859,74 +1023,122 @@ class OcrMatcherService {
       allCandidates.addAll(_buildNameCandidates(pass));
     }
 
+    // Class-first hard filter (poin 1). `classConfidence == null` berarti
+    // deteksi berasal dari satu sumber eksplisit (matchFromRawText /
+    // matchFromSeparateTexts) tanpa vote yang bertentangan, jadi kelas
+    // dianggap cukup yakin. Di recognizeAndMatch, confidence adalah
+    // pangsa vote mayoritas; <= 0.5 berarti vote terbelah -> tidak yakin.
+    final effectiveClassConfidence =
+        classConfidence ?? (detectedClass != null ? 1.0 : null);
+    final classCertain = detectedClass != null &&
+        (classConfidence == null || classConfidence > 0.5);
+    final filtered = classCertain
+        ? students.where((s) => s.kelas == detectedClass).toList()
+        : students;
+    final searchPool = filtered.isNotEmpty ? filtered : students;
+
     if (allCandidates.isEmpty) {
-      final fallbackPool = detectedClass != null
-          ? students.where((s) => s.kelas == detectedClass).toList()
-          : students;
-      final unscannedFallback = fallbackPool
-          .where((s) => !alreadyScannedIds.contains(s.id))
-          .toList();
-      final chosenPool =
-          unscannedFallback.isNotEmpty ? unscannedFallback : fallbackPool;
-      final top = chosenPool.take(3).toList();
+      // Tidak ada teks nama yang bisa dipakai: jangan pernah menebak siswa.
+      // topCandidates hanyalah 3 siswa pertama menurut urutan deterministik
+      // (kelas, absen, id) untuk konfirmasi manual guru.
+      final deterministic = [...searchPool]
+        ..sort((a, b) => a.compareTo(b));
+      final top = deterministic.take(3).toList();
       return OcrMatchResult(
-        matchedStudent: top.isNotEmpty ? top.first : students.first,
+        matchedStudent: null,
         detectedClass: detectedClass,
         detectedPackage: detectedPackage,
         confidence: 0.0,
         rawOcrText: rawOcrText,
         topCandidates: top,
+        classConfidence: effectiveClassConfidence,
+        margin: 0.0,
       );
     }
 
-    // 3. Evaluasi seluruh 216 siswa menggunakan Soft Class Boosting
-    // (siswa dari kelas terdeteksi mendapat bonus +0.16, namun kelas lain tetap dicek
-    // agar salah tulis/salah baca kelas tidak membuang siswa yang benar)
+    // 3. Evaluasi kandidat di searchPool (36 siswa bila kelas yakin,
+    //    216 siswa bila kelas tidak terdeteksi / tidak yakin).
+    // Soft class boosting (+0.16) dihapus: kelas kini hard filter, bukan bonus.
     final scored = <_ScoredStudent>[];
-    for (final student in students) {
+    for (final student in searchPool) {
       final normalizedStudent = _normalizeLetters(student.nama);
-      var bestRawSim = 0.0;
       var strongHitCount = 0;
+      _NameScore? bestMultiToken;
+      _NameScore? bestSingleToken;
 
       for (final candidate in allCandidates) {
-        final s = _ensembleSimilarity(candidate, normalizedStudent);
-        if (s > bestRawSim) bestRawSim = s;
-        if (s >= 0.65) strongHitCount++;
+        final nameScore = _scoreName(candidate, normalizedStudent);
+        if (nameScore.score >= 0.65) strongHitCount++;
+        if (nameScore.queryTokens >= 2) {
+          if (bestMultiToken == null ||
+              nameScore.score > bestMultiToken.score) {
+            bestMultiToken = nameScore;
+          }
+        } else {
+          if (bestSingleToken == null ||
+              nameScore.score > bestSingleToken.score) {
+            bestSingleToken = nameScore;
+          }
+        }
       }
 
-      var finalScore = bestRawSim;
+      // Bukti multi-token diutamakan: skor dari kandidat satu token tidak
+      // boleh mengalahkan bacaan nama multi-token untuk siswa yang sama.
+      final chosen = bestMultiToken ?? bestSingleToken;
+      if (chosen == null) continue;
+      var finalScore = chosen.score;
 
       // Bonus konsensus jika beberapa kandidat/pass sama-sama cocok
       if (strongHitCount >= 2 && finalScore > 0.40) {
         finalScore = math.min(1.0, finalScore + 0.04);
       }
 
-      // Soft Class Boosting (+0.16 jika kelas cocok dengan hasil deteksi LJK)
-      if (detectedClass != null &&
-          student.kelas == detectedClass &&
-          finalScore >= 0.28) {
-        finalScore = math.min(1.0, finalScore + 0.16);
-      }
+      // (Dihapus, poin 5) Penalti 0.86 untuk siswa yang sudah discan:
+      // scan ulang eksplisit harus mendapat skor yang sama seperti scan
+      // pertama, jadi alreadyScannedIds sengaja tidak dipakai di sini.
 
-      // Penalti ringan jika LJK siswa ini sudah pernah discan & tersimpan
-      if (alreadyScannedIds.contains(student.id)) {
-        finalScore *= 0.86;
-      }
-
-      scored.add(_ScoredStudent(student, finalScore));
+      scored.add(_ScoredStudent(student, finalScore, chosen));
     }
 
-    scored.sort((a, b) => b.score.compareTo(a.score));
+    scored.sort(_compareScored);
     final top = scored.take(3).toList();
+    if (top.isEmpty) {
+      return OcrMatchResult(
+        matchedStudent: null,
+        detectedClass: detectedClass,
+        detectedPackage: detectedPackage,
+        confidence: 0.0,
+        rawOcrText: rawOcrText,
+        topCandidates: const <Student>[],
+        classConfidence: effectiveClassConfidence,
+        margin: 0.0,
+      );
+    }
+
+    final best = top.first;
+    final secondScore = top.length > 1 ? top[1].score : 0.0;
+    final margin = best.score - secondScore;
+    final tokenGatePass = best.nameScore?.passesTokenGate ?? false;
+    final accepted = tokenGatePass &&
+        best.score >= kAcceptScore &&
+        margin >= kMinMargin;
+    // Bila token gate gagal, confidence diturunkan: skor mentah kemiripan
+    // satu token bisa tinggi, tetapi keputusan pencocokannya tidak bisa
+    // dipercaya — hasilnya harus terbaca sebagai "unknown", bukan nyaris cocok.
+    final confidence = accepted
+        ? best.score
+        : (tokenGatePass ? best.score : best.score * 0.4);
 
     return OcrMatchResult(
-      matchedStudent: top.first.student,
+      matchedStudent: accepted ? best.student : null,
       detectedClass: detectedClass,
       detectedPackage: detectedPackage,
-      confidence: top.first.score,
+      confidence: confidence,
       rawOcrText: rawOcrText,
       topCandidates: top.map((e) => e.student).toList(),
       candidateScores: {for (final e in top) e.student.id: e.score},
+      classConfidence: effectiveClassConfidence,
+      margin: margin,
     );
   }
 
@@ -1015,20 +1227,44 @@ class OcrMatcherService {
     return w.replaceAll(RegExp(r'([A-Z])\1+'), r'$1');
   }
 
-  /// Skor kemiripan nama Indonesia (Token/Inisial + Jaro-Winkler + Bigram + Fonetik)
+  /// Skor kemiripan nama Indonesia (Token/Inisial + Jaro-Winkler + Bigram + Fonetik).
+  /// Wrapper atas [_scoreName] untuk pemakaian yang hanya butuh skornya
+  /// (mis. Mode B huruf grid).
   double _ensembleSimilarity(String query, String target) {
-    if (query.isEmpty || target.isEmpty) return 0.0;
-    if (query == target) return 1.0;
+    return _scoreName(query, target).score;
+  }
+
+  /// Penilaian lengkap satu bacaan nama OCR terhadap satu nama siswa,
+  /// termasuk jumlah token yang cocok untuk token gate (Part A).
+  _NameScore _scoreName(String query, String target) {
+    if (query.isEmpty || target.isEmpty) {
+      // Sama seperti _ensembleSimilarity semula: input kosong = skor 0.
+      return const _NameScore(score: 0.0, matchedTokens: 0, queryTokens: 0);
+    }
+    if (query == target) {
+      final tokenCount =
+          query.split(' ').where((t) => t.isNotEmpty).length;
+      return _NameScore(
+        score: 1.0,
+        matchedTokens: tokenCount,
+        queryTokens: tokenCount,
+      );
+    }
 
     final qTokens = query.split(' ').where((t) => t.isNotEmpty).toList();
     final tTokens = target.split(' ').where((t) => t.isNotEmpty).toList();
     if (qTokens.isEmpty || tTokens.isEmpty) {
-      return _jaroWinkler(query, target);
+      return _NameScore(
+        score: _jaroWinkler(query, target),
+        matchedTokens: 0,
+        queryTokens: qTokens.length,
+      );
     }
 
     var totalTokenScore = 0.0;
     var lastMatchedIdx = -1;
     var orderMatches = 0;
+    var matchedTokens = 0;
 
     for (final qt in qTokens) {
       var bestTokenSim = 0.0;
@@ -1062,6 +1298,11 @@ class OcrMatcherService {
         orderMatches++;
         lastMatchedIdx = bestIdx;
       }
+      // Token dihitung "cocok" hanya bila panjangnya >= 2 huruf dan
+      // kemiripannya >= 0.72: inisial satu huruf tidak pernah dihitung.
+      if (qt.length >= 2 && bestTokenSim >= 0.72) {
+        matchedTokens++;
+      }
       totalTokenScore += bestTokenSim;
     }
 
@@ -1074,9 +1315,19 @@ class OcrMatcherService {
 
     // Jika siswa menulis nama depan & tengah dengan sangat jelas meski nama belakang disingkat
     if (qTokens.length >= 2 && avgTokenCoverage >= 0.86) {
-      return math.max(blended, 0.82 * avgTokenCoverage).clamp(0.0, 1.0);
+      final score =
+          math.max(blended, 0.82 * avgTokenCoverage).clamp(0.0, 1.0);
+      return _NameScore(
+        score: score,
+        matchedTokens: matchedTokens,
+        queryTokens: qTokens.length,
+      );
     }
-    return blended.clamp(0.0, 1.0);
+    return _NameScore(
+      score: blended.clamp(0.0, 1.0),
+      matchedTokens: matchedTokens,
+      queryTokens: qTokens.length,
+    );
   }
 
   double _bigramDice(String s1, String s2) {
@@ -1180,10 +1431,52 @@ class OcrMatcherService {
 }
 
 class _ScoredStudent {
-  const _ScoredStudent(this.student, this.score);
+  const _ScoredStudent(this.student, this.score, [this.nameScore]);
 
   final Student student;
   final double score;
+
+  /// Penilaian nama yang menghasilkan [score] (null untuk skor Mode B
+  /// huruf grid, yang tidak punya token nama).
+  final _NameScore? nameScore;
+}
+
+/// Urutan deterministik kandidat: skor desc, lalu [Student.compareTo]
+/// (kelas, no absen, id) — tidak pernah posisi mentah di list input.
+int _compareScored(_ScoredStudent a, _ScoredStudent b) {
+  final byScore = b.score.compareTo(a.score);
+  if (byScore != 0) return byScore;
+  return a.student.compareTo(b.student);
+}
+
+/// Hasil penilaian satu bacaan nama OCR terhadap satu nama siswa.
+class _NameScore {
+  const _NameScore({
+    required this.score,
+    required this.matchedTokens,
+    required this.queryTokens,
+  });
+
+  final double score;
+
+  /// Jumlah token bacaan (panjang >= 2, kemiripan >= 0.72) yang cocok
+  /// dengan token nama siswa.
+  final int matchedTokens;
+
+  /// Jumlah token pada bacaan nama OCR.
+  final int queryTokens;
+
+  /// Cakupan token yang cocok terhadap seluruh token bacaan.
+  double get coverage =>
+      queryTokens == 0 ? 0.0 : matchedTokens / queryTokens;
+
+  /// Token gate (Part A): bacaan harus punya >= 2 token DAN minimal
+  /// 2 token cocok ATAU cakupan >= 60%. Satu token/inisial saja
+  /// tidak pernah cukup, berapa pun skor kemiripannya.
+  bool get passesTokenGate =>
+      queryTokens >= 2 &&
+      (matchedTokens >= OcrMatcherService.kMinMatchedTokens ||
+          coverage >= OcrMatcherService.kMinTokenCoverage);
 }
 
 class _SpatialFields {

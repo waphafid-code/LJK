@@ -25,7 +25,7 @@ class ScanResultScreen extends StatefulWidget {
 }
 
 class _ScanResultScreenState extends State<ScanResultScreen> {
-  late Student _selectedStudent;
+  Student? _selectedStudent;
   late ExamPackage _packageType;
   late OmrProcessingResult _omrResult;
   late Map<int, Set<String>> _selectedByQuestion;
@@ -61,8 +61,11 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
       context,
       students: widget.provider.students,
       scanHistory: widget.provider.scanHistory,
-      initialClass: widget.draft.ocrMatch.detectedClass ?? _selectedStudent.kelas,
-      selectedStudentId: _selectedStudent.id,
+      // Class-filtered full picker, starting from the detected class so the
+      // teacher only sees the relevant class first. Never pre-fills a student.
+      initialClass:
+          widget.draft.ocrMatch.detectedClass ?? _selectedStudent?.kelas,
+      selectedStudentId: _selectedStudent?.id,
     );
     if (chosen != null && mounted) {
       setState(() {
@@ -70,6 +73,15 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
         _studentConfirmed = true;
       });
     }
+  }
+
+  /// One-tap pick from the top-3 OCR candidates. This is the primary path
+  /// out of the unknown-identity state and counts as explicit confirmation.
+  void _pickTopCandidate(Student candidate) {
+    setState(() {
+      _selectedStudent = candidate;
+      _studentConfirmed = true;
+    });
   }
 
   Future<void> _switchPackage(ExamPackage pkg) async {
@@ -375,26 +387,68 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
   Future<void> _saveAndContinue() async {
     if (_isSaving || _isReprocessing) return;
 
+    final selected = _selectedStudent;
+    if (selected == null) {
+      // Unknown identity: there is nothing to save yet. The only path
+      // forward is picking a student — never save as a fallback student.
+      final decision = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Siswa Belum Teridentifikasi'),
+          content: const Text(
+            'Siswa tidak teridentifikasi — pilih dari 3 kandidat teratas '
+            'atau dari daftar siswa sebelum menyimpan.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop('cancel'),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop('pick'),
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF0F172A),
+              ),
+              child: const Text('Pilih Siswa'),
+            ),
+          ],
+        ),
+      );
+      if (decision == 'pick' && mounted) {
+        await _pickStudent();
+      }
+      return;
+    }
+
     if (!_studentConfirmed) {
+      // Defensive: a selected-but-unconfirmed student (low OCR confidence).
+      // "Tetap Simpan" is only offered when OCR actually produced evidence
+      // (confidence > 0 and at least one candidate); with confidence 0.0 or
+      // no candidates the only path is picking a student.
+      final canKeepSaving = widget.draft.ocrMatch.confidence > 0.0 &&
+          widget.draft.ocrMatch.topCandidates.isNotEmpty;
       final decision = await showDialog<String>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Konfirmasi Identitas Siswa'),
           content: Text(
-            'Keyakinan OCR rendah. Pastikan siswa benar-benar ${_selectedStudent.nama} (${_selectedStudent.kelas}) atau pilih dari daftar siswa.',
+            'Keyakinan OCR rendah (${(widget.draft.ocrMatch.confidence * 100).round()}%). '
+            'Pastikan siswa benar-benar ${selected.nama} (${selected.kelas}) '
+            'atau pilih dari daftar siswa.',
           ),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop('pick'),
               child: const Text('Ganti Siswa'),
             ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop('confirm'),
-              style: FilledButton.styleFrom(
-                backgroundColor: const Color(0xFF0F172A),
+            if (canKeepSaving)
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop('confirm'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF0F172A),
+                ),
+                child: const Text('Tetap Simpan'),
               ),
-              child: const Text('Tetap Simpan'),
-            ),
           ],
         ),
       );
@@ -408,14 +462,16 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
     }
 
     if (!mounted) return;
-    final existing = widget.provider.existingResultFor(_selectedStudent.id);
+    final student = _selectedStudent;
+    if (student == null) return;
+    final existing = widget.provider.existingResultFor(student.id);
     if (existing != null) {
       final confirm = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('Data Siswa Sudah Ada'),
           content: Text(
-            'Data ${_selectedStudent.nama} (${_selectedStudent.kelas}) sudah tercatat '
+            'Data ${student.nama} (${student.kelas}) sudah tercatat '
             '(Benar: ${existing.totalBenar}, Salah: ${existing.totalSalah}). '
             'Timpa dengan hasil scan baru?',
           ),
@@ -439,17 +495,17 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
 
     setState(() => _isSaving = true);
     try {
-      if (_selectedStudent.id != widget.draft.ocrMatch.matchedStudent?.id) {
+      if (student.id != widget.draft.ocrMatch.matchedStudent?.id) {
         widget.provider.learnManualCorrection(
           widget.draft.ocrMatch.rawOcrText,
-          _selectedStudent.id,
+          student.id,
         );
       }
       final result = ScanResult(
-        studentId: _selectedStudent.id,
-        nama: _selectedStudent.nama,
-        kelas: _selectedStudent.kelas,
-        noAbsen: _selectedStudent.noAbsen,
+        studentId: student.id,
+        nama: student.nama,
+        kelas: student.kelas,
+        noAbsen: student.noAbsen,
         packageType: _packageType,
         pgBiasa: _omrResult.pgBiasa,
         pgKompleks: _omrResult.pgKompleks,
@@ -471,7 +527,10 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final highConfidence = widget.draft.ocrMatch.isHighConfidence;
+    // Identity is "confident" only under the provider gate (confidence
+    // >= 0.68 and top-2 margin >= 0.08); a bare matcher score is not enough.
+    final highConfidence = widget.draft.hasConfidentIdentity;
+    final student = _selectedStudent;
     final packageColor = _packageType == ExamPackage.tipeA
         ? const Color(0xFF1D4ED8)
         : const Color(0xFF4F46E5);
@@ -566,7 +625,16 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
                   ),
                 ],
 
-                if (!_studentConfirmed) ...[
+                // Unknown identity: no student is selected yet. The teacher
+                // must pick one of the top-3 candidates or from the full
+                // (class-filtered) list before anything can be saved.
+                if (student == null) ...[
+                  _UnknownIdentityCard(
+                    draft: widget.draft,
+                    onPickCandidate: _pickTopCandidate,
+                    onPickFromList: _pickStudent,
+                  ),
+                ] else if (!_studentConfirmed) ...[
                   Container(
                     margin: const EdgeInsets.only(bottom: 10),
                     padding: const EdgeInsets.all(12),
@@ -699,7 +767,7 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
                       ),
                       const SizedBox(height: 12),
                       Text(
-                        _selectedStudent.nama,
+                        student?.nama ?? 'Siswa tidak teridentifikasi',
                         style: Theme.of(context).textTheme.titleLarge?.copyWith(
                               fontWeight: FontWeight.w800,
                               color: const Color(0xFF0F172A),
@@ -765,9 +833,15 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
                                 ),
                                 const SizedBox(width: 5),
                                 Text(
-                                  widget.draft.ocrMatch.detectedClass != null
-                                      ? 'Kelas: ${_selectedStudent.kelas}'
-                                      : _selectedStudent.kelas,
+                                  student == null
+                                      ? (widget.draft.ocrMatch.detectedClass !=
+                                              null
+                                          ? 'Kelas terdeteksi: ${widget.draft.ocrMatch.detectedClass}'
+                                          : 'Kelas belum terdeteksi')
+                                      : (widget.draft.ocrMatch.detectedClass !=
+                                              null
+                                          ? 'Kelas: ${student.kelas}'
+                                          : student.kelas),
                                   style: TextStyle(
                                     fontWeight: FontWeight.w700,
                                     color: widget.draft.ocrMatch.detectedClass != null
@@ -779,11 +853,13 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
                               ],
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          _InfoChip(
-                            icon: Icons.format_list_numbered_rounded,
-                            label: 'No. Absen ${_selectedStudent.noAbsen}',
-                          ),
+                          if (student != null) ...[
+                            const SizedBox(width: 8),
+                            _InfoChip(
+                              icon: Icons.format_list_numbered_rounded,
+                              label: 'No. Absen ${student.noAbsen}',
+                            ),
+                          ],
                           const Spacer(),
                           OutlinedButton.icon(
                             onPressed: _pickStudent,
@@ -792,6 +868,28 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
                           ),
                         ],
                       ),
+                      // OCR decision log: detected class, confidence, top-2
+                      // margin and the top-3 candidates with their scores.
+                      const SizedBox(height: 10),
+                      Text(
+                        _ocrDecisionSummary(widget.draft),
+                        style: const TextStyle(
+                          fontSize: 11,
+                          height: 1.45,
+                          color: Color(0xFF64748B),
+                        ),
+                      ),
+                      if (widget.draft.isRescan) ...[
+                        const SizedBox(height: 6),
+                        const Text(
+                          'Pemindaian ulang: siswa ini sudah tersimpan — menyimpan akan menimpa data lama.',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFFB45309),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -849,6 +947,28 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
                   menjodohkan: _omrResult.menjodohkan,
                   totalBenar: _omrResult.totalBenar,
                   totalSalah: _omrResult.totalSalah,
+                ),
+                const SizedBox(height: 10),
+                // OMR engine diagnostics (small text): warp + engine used.
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Text(
+                    'Diagnostik OMR — Mesin: ${_omrResult.usedOpenCv ? 'OpenCV' : 'Dart (fallback)'}'
+                    ' • Warp perspektif: ${_omrResult.usedPerspectiveWarp ? 'ya' : 'tidak'}'
+                    ' • Ambang isi: ${(widget.provider.answerKeyConfig.fillThreshold * 100).round()}%',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: Color(0xFF64748B),
+                    ),
+                  ),
                 ),
 
                 // PG Kompleks Partial Match Card ("Benar 1/3", etc.)
@@ -1037,6 +1157,18 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
                                           color: Color(0xFF0F172A),
                                         ),
                                       ),
+                                      if (d.fillRatios.isNotEmpty)
+                                        Text(
+                                          'isi maks ${((d.fillRatios.values.reduce((a, b) => a > b ? a : b)) * 100).round()}%',
+                                          style: const TextStyle(
+                                            fontSize: 9,
+                                            fontWeight: FontWeight.w600,
+                                            color: Color(0xFF64748B),
+                                            fontFeatures: [
+                                              FontFeature.tabularFigures(),
+                                            ],
+                                          ),
+                                        ),
                                       if (partialShort != null)
                                         Text(
                                           partialShort,
@@ -1186,7 +1318,13 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
               const SizedBox(width: 12),
               Expanded(
                 child: FilledButton.icon(
-                  onPressed: (_isSaving || _isReprocessing) ? null : _saveAndContinue,
+                  // Disabled until a student is identified/picked: an
+                  // unidentified draft must never be saved.
+                  onPressed: (_isSaving ||
+                          _isReprocessing ||
+                          _selectedStudent == null)
+                      ? null
+                      : _saveAndContinue,
                   icon: _isSaving
                       ? const SizedBox(
                           width: 18,
@@ -1210,6 +1348,179 @@ class _ScanResultScreenState extends State<ScanResultScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// One-line summary of the OCR identity decision for the diagnostics line.
+String _ocrDecisionSummary(PendingScanDraft draft) {
+  final match = draft.ocrMatch;
+  final candidates = draft.topCandidates;
+  final candidateText = candidates.isEmpty
+      ? 'tidak ada kandidat'
+      : candidates.map((c) {
+          final score = draft.scoreFor(c);
+          final scoreText =
+              score == null ? 'skor —' : 'skor ${(score * 100).round()}%';
+          return '${c.nama} ($scoreText)';
+        }).join(', ');
+  return 'Diagnosis OCR — kelas terdeteksi: ${draft.detectedClass ?? '—'}'
+      ' • keyakinan ${(match.confidence * 100).round()}%'
+      ' • margin ${(draft.ocrMargin * 100).round()}%'
+      '\nKandidat: $candidateText';
+}
+
+/// Unknown-identity card: shown when OCR could not identify the student.
+/// Offers the top-3 candidates as one-tap buttons plus the class-filtered
+/// full student picker. Never pre-fills any student.
+class _UnknownIdentityCard extends StatelessWidget {
+  const _UnknownIdentityCard({
+    required this.draft,
+    required this.onPickCandidate,
+    required this.onPickFromList,
+  });
+
+  final PendingScanDraft draft;
+  final ValueChanged<Student> onPickCandidate;
+  final VoidCallback onPickFromList;
+
+  @override
+  Widget build(BuildContext context) {
+    final detectedClass = draft.ocrMatch.detectedClass;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFEF2F2),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFFCA5A5)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Row(
+            children: [
+              Icon(
+                Icons.person_off_rounded,
+                color: Color(0xFFDC2626),
+                size: 20,
+              ),
+              SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Siswa tidak teridentifikasi — pilih dari 3 kandidat teratas',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF991B1B),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            detectedClass != null
+                ? 'Kelas terdeteksi: $detectedClass. Ketuk salah satu kandidat di bawah ini.'
+                : 'Kelas tidak terdeteksi. Ketuk salah satu kandidat di bawah ini.',
+            style: const TextStyle(
+              fontSize: 12,
+              color: Color(0xFF7F1D1D),
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (draft.topCandidates.isEmpty)
+            const Text(
+              'Tidak ada kandidat — OCR tidak membaca nama sama sekali. '
+              'Pilih dari daftar siswa atau ulangi foto dengan pencahayaan lebih baik.',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFF7F1D1D),
+              ),
+            )
+          else
+            ...draft.topCandidates.map((candidate) {
+              final score = draft.scoreFor(candidate);
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: OutlinedButton(
+                  onPressed: () => onPickCandidate(candidate),
+                  style: OutlinedButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    side: const BorderSide(color: Color(0xFFFCA5A5)),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    alignment: Alignment.centerLeft,
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              candidate.nama,
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w800,
+                                color: Color(0xFF0F172A),
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '${candidate.kelas} • No. Absen ${candidate.noAbsen}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: Color(0xFF475569),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (score != null)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFEF2F2),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            '${(score * 100).round()}%',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFFDC2626),
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              );
+            }),
+          OutlinedButton.icon(
+            onPressed: onPickFromList,
+            icon: const Icon(Icons.list_rounded, size: 18),
+            label: Text(
+              detectedClass != null
+                  ? 'Pilih dari Daftar Siswa ($detectedClass)'
+                  : 'Pilih dari Daftar Siswa',
+            ),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: const Color(0xFF991B1B),
+              side: const BorderSide(color: Color(0xFFFCA5A5)),
+              padding: const EdgeInsets.symmetric(vertical: 12),
+            ),
+          ),
+        ],
       ),
     );
   }

@@ -97,8 +97,188 @@ FAKHIRA MAISA RISAN1
     test('handles ambiguous / garbage OCR gracefully with low confidence', () {
       const ocrText = '12345 ??? ###';
       final res = matcher.matchFromRawText(ocrText, allStudents);
+      // Part A: garbage OCR must be unknown, never a guessed student.
+      expect(res.matchedStudent, isNull);
       expect(res.isHighConfidence, isFalse);
-      expect(res.confidence, lessThan(0.5));
+      expect(res.confidence, lessThan(0.45));
+      expect(res.topCandidates, isNotEmpty);
+    });
+  });
+
+  group('Smart identity gates (Part A)', () {
+    test('garbage, empty, and single-token OCR return unknown with low confidence', () {
+      for (final ocrText in <String>['12345 ??? ###', '', 'ADITYA', 'PRATAMA']) {
+        final res = matcher.matchFromRawText(ocrText, allStudents);
+        expect(res.matchedStudent, isNull, reason: 'OCR: "$ocrText"');
+        expect(res.confidence, lessThan(0.45), reason: 'OCR: "$ocrText"');
+        expect(res.isHighConfidence, isFalse, reason: 'OCR: "$ocrText"');
+        // Top-3 tetap diisi untuk konfirmasi manual guru.
+        expect(res.topCandidates, isNotEmpty, reason: 'OCR: "$ocrText"');
+      }
+    });
+
+    test('noisy name with correct class wins with margin; same name with wrong class must not win', () {
+      const correctClassOcr = """
+SMAN 4 PADANG
+NAMA : AD1TYA PUTRA PRATAMA
+KELAS : X E.1
+PAKET : TIPE A
+""";
+      final res = matcher.matchFromRawText(correctClassOcr, allStudents);
+      expect(res.detectedClass, 'X E.1');
+      expect(res.matchedStudent?.id, 'XE1_01');
+      expect(res.matchedStudent?.nama, 'ADITYA PUTRA PRATAMA');
+      expect(res.margin, greaterThanOrEqualTo(0.08));
+      expect(res.classConfidence, isNotNull);
+      expect(res.topCandidates.first.id, 'XE1_01');
+
+      const wrongClassOcr = """
+NAMA : ADITYA PUTRA PRATAMA
+KELAS : X E.2
+""";
+      final wrong = matcher.matchFromRawText(wrongClassOcr, allStudents);
+      expect(wrong.detectedClass, 'X E.2');
+      // Aditya tidak ada di pool X E.2, jadi tidak boleh ada yang menang.
+      expect(wrong.matchedStudent, isNull);
+      expect(wrong.matchedStudent?.id, isNot('XE1_01'));
+      expect(
+        wrong.topCandidates.every((s) => s.kelas == 'X E.2'),
+        isTrue,
+      );
+    });
+
+    test('low margin between two similar names returns unknown', () {
+      // MUHAMMAD RAFIF ada di X E.4 (tanpa YODISTA) dan X E.5
+      // (MUHAMMAD RAFIF YODISTA): tanpa kelas, keduanya nyaris sama.
+      final res = matcher.matchFromRawText('MUHAMMAD RAFIF', allStudents);
+      expect(res.matchedStudent, isNull);
+      // Skornya tinggi — yang menolak adalah margin, bukan skor.
+      expect(res.confidence, greaterThanOrEqualTo(0.68));
+      expect(res.margin, lessThan(0.08));
+      final scores = res.candidateScores;
+      expect(scores['XE4_21'], isNotNull);
+      expect(scores['XE5_21'], isNotNull);
+      expect(
+        (scores['XE4_21']! - scores['XE5_21']!).abs(),
+        lessThan(0.08),
+      );
+      expect(
+        res.topCandidates.map((s) => s.id),
+        containsAll(<String>['XE4_21', 'XE5_21']),
+      );
+    });
+
+    test('exact score tie returns unknown but the top candidate is deterministic by id, independent of list order', () {
+      const inXe2 = Student(
+        id: 'XE2_01',
+        kelas: 'X E.2',
+        noAbsen: 1,
+        nama: 'BUDI SANTOSO',
+      );
+      const inXe1 = Student(
+        id: 'XE1_01',
+        kelas: 'X E.1',
+        noAbsen: 1,
+        nama: 'BUDI SANTOSO',
+      );
+      final order1 = matcher.matchFromRawText('BUDI SANTOSO', [inXe2, inXe1]);
+      final order2 = matcher.matchFromRawText('BUDI SANTOSO', [inXe1, inXe2]);
+      for (final res in [order1, order2]) {
+        // Skor seri persis -> margin 0 -> unknown, bukan tebak urutan list.
+        expect(res.matchedStudent, isNull);
+        expect(res.margin, 0.0);
+        // "Pemenang" top-1 deterministik menurut Student.compareTo
+        // (kelas, absen, id), bukan posisi di list input.
+        expect(res.topCandidates.first.id, 'XE1_01');
+      }
+    });
+
+    test('tie for second place is ordered deterministically, independent of list order', () {
+      const winner = Student(
+        id: 'XE1_01',
+        kelas: 'X E.1',
+        noAbsen: 1,
+        nama: 'DEWI LESTARI SARI',
+      );
+      const secondXe3 = Student(
+        id: 'XE3_05',
+        kelas: 'X E.3',
+        noAbsen: 5,
+        nama: 'DEWI LESTARI',
+      );
+      const secondXe2 = Student(
+        id: 'XE2_05',
+        kelas: 'X E.2',
+        noAbsen: 5,
+        nama: 'DEWI LESTARI',
+      );
+      final res1 = matcher.matchFromRawText(
+        'DEWI LESTARI SARI',
+        [secondXe3, winner, secondXe2],
+      );
+      final res2 = matcher.matchFromRawText(
+        'DEWI LESTARI SARI',
+        [secondXe2, secondXe3, winner],
+      );
+      for (final res in [res1, res2]) {
+        expect(res.matchedStudent?.id, 'XE1_01');
+        expect(
+          res.topCandidates.map((s) => s.id).toList(),
+          <String>['XE1_01', 'XE2_05', 'XE3_05'],
+        );
+      }
+    });
+
+    test('already-scanned student is not demoted on an explicit re-scan', () {
+      const ocrText = 'ADITYA PUTRA PRATAMA\nKELAS : X E.1';
+      final rescanned = matcher.matchFromRawText(
+        ocrText,
+        allStudents,
+        alreadyScannedIds: {'XE1_01'},
+      );
+      expect(rescanned.matchedStudent?.id, 'XE1_01');
+      // Penalti 0.86 yang lama akan membatasi skor ini di 0.86.
+      expect(rescanned.confidence, greaterThanOrEqualTo(0.99));
+      final firstScan = matcher.matchFromRawText(ocrText, allStudents);
+      expect(firstScan.confidence, rescanned.confidence);
+    });
+
+    test('learned correction overrides fuzzy matching, but only for keys with >= 3 tokens', () {
+      final local = OcrMatcherService();
+      local.learnManualCorrection('ADITYA PUTRA PRATAMA', 'XE1_04');
+      expect(local.learnedCorrections['ADITYA PUTRA PRATAMA'], 'XE1_04');
+      final corrected = local.matchFromRawText(
+        'ADITYA PUTRA PRATAMA',
+        allStudents,
+      );
+      expect(corrected.matchedStudent?.id, 'XE1_04');
+      expect(corrected.confidence, 0.99);
+
+      final shortKey = OcrMatcherService();
+      shortKey.learnManualCorrection('MUHAMMAD RAFIF', 'XE5_21');
+      expect(shortKey.learnedCorrections, isEmpty);
+      final ambiguous = shortKey.matchFromRawText(
+        'MUHAMMAD RAFIF',
+        allStudents,
+      );
+      expect(ambiguous.matchedStudent, isNull);
+    });
+
+    test('Mode B blank grid returns unknown instead of the first student', () {
+      const grid = IdentityGridReadResult(
+        detectedClass: 'X E.1',
+        detectedAbsen: null,
+        detectedNameLetters: '',
+      );
+      final res = matcher.matchFromIdentityGrid(
+        gridResult: grid,
+        students: allStudents,
+      );
+      expect(res.matchedStudent, isNull);
+      expect(res.confidence, 0.0);
+      expect(res.topCandidates, isNotEmpty);
+      // Kepala daftar konfirmasi manual yang deterministik, bukan match.
+      expect(res.topCandidates.first.id, 'XE1_01');
     });
   });
 

@@ -50,7 +50,7 @@ void main() {
     expect(reloaded.fillThreshold, closeTo(0.48, 0.001));
   });
 
-  test('saves scan history atomically and overwrites duplicate studentId', () async {
+  test('saves scan history atomically, overwrites only the same studentId, and records audit fields', () async {
     final first = ScanResult(
       studentId: 'XE2_05',
       nama: 'FAKHIRA MAISA RISANI',
@@ -79,22 +79,129 @@ void main() {
     await storage.saveScanResult(first);
     await storage.saveScanResult(second);
 
-    // Overwrite XE2_05 with improved score.
+    // First save has no previous scan to audit.
+    var loaded = await storage.loadScanHistory();
+    expect(loaded['XE2_05']!.previousScore, isNull);
+    expect(loaded['XE2_05']!.previousScannedAt, isNull);
+    expect(loaded['XE1_01']!.previousScore, isNull);
+    expect(loaded['XE1_01']!.previousScannedAt, isNull);
+
+    // Overwrite XE2_05 with improved score: only that key changes, and the
+    // previous score / scan time are recorded as audit fields.
     final overwritten = first.copyWith(
       pgBiasa: const SectionScore(correct: 14, wrong: 1),
     );
     await storage.saveScanResult(overwritten);
 
-    final loaded = await storage.loadScanHistory();
+    loaded = await storage.loadScanHistory();
     expect(loaded.length, 2);
     expect(loaded.keys.toList(), ['XE1_01', 'XE2_05']);
     expect(loaded['XE2_05']!.pgBiasa.correct, 14);
     expect(loaded['XE2_05']!.totalBenar, 30);
+    expect(loaded['XE2_05']!.previousScore, 26);
+    expect(
+      loaded['XE2_05']!.previousScannedAt,
+      DateTime.utc(2026, 12, 10, 9, 0),
+    );
+    // A different student is never clobbered by the overwrite.
+    expect(loaded['XE1_01']!.pgBiasa.correct, 15);
+    expect(loaded['XE1_01']!.totalBenar, 35);
+    expect(loaded['XE1_01']!.previousScore, isNull);
+    expect(loaded['XE1_01']!.previousScannedAt, isNull);
+
+    // A second re-scan chains the audit fields to the immediately
+    // preceding scan, not the original one.
+    final overwrittenAgain = overwritten.copyWith(
+      pgBiasa: const SectionScore(correct: 15, wrong: 0),
+      scannedAt: DateTime.utc(2026, 12, 10, 9, 5),
+    );
+    await storage.saveScanResult(overwrittenAgain);
+
+    loaded = await storage.loadScanHistory();
+    expect(loaded.length, 2);
+    expect(loaded['XE2_05']!.totalBenar, 31);
+    expect(loaded['XE2_05']!.previousScore, 30);
+    expect(
+      loaded['XE2_05']!.previousScannedAt,
+      DateTime.utc(2026, 12, 10, 9, 0),
+    );
+    expect(loaded['XE1_01']!.totalBenar, 35);
 
     await storage.deleteScanResult('XE1_01');
     final afterDelete = await storage.loadScanHistory();
     expect(afterDelete.length, 1);
     expect(afterDelete.containsKey('XE1_01'), isFalse);
+  });
+
+  test('persists warp/engine flags and per-question fillRatios through save/load', () async {
+    final result = ScanResult(
+      studentId: 'XE2_05',
+      nama: 'FAKHIRA MAISA RISANI',
+      kelas: 'X E.2',
+      noAbsen: 5,
+      packageType: ExamPackage.tipeA,
+      pgBiasa: const SectionScore(correct: 10, wrong: 5),
+      pgKompleks: const SectionScore(correct: 7, wrong: 3),
+      benarSalah: const SectionScore(correct: 4, wrong: 1),
+      menjodohkan: const SectionScore(correct: 5, wrong: 0),
+      scannedAt: DateTime.utc(2026, 12, 10, 9, 0),
+      usedOpenCv: true,
+      warpPath: 'opencv',
+      engineFallback: true,
+      details: [
+        const QuestionDetailResult(
+          number: 1,
+          type: QuestionType.pgBiasa,
+          detectedOptions: {'B'},
+          expectedOptions: {'B'},
+          status: AnswerStatus.correct,
+          fillRatios: {'A': 0.10, 'B': 0.85, 'C': 0.05, 'D': 0.02},
+        ),
+      ],
+    );
+
+    await storage.saveScanResult(result);
+
+    final loaded = await storage.loadScanHistory();
+    final reloaded = loaded['XE2_05']!;
+    expect(reloaded.usedOpenCv, isTrue);
+    expect(reloaded.warpPath, 'opencv');
+    expect(reloaded.engineFallback, isTrue);
+    expect(reloaded.details.length, 1);
+    expect(reloaded.details.first.fillRatios['B'], closeTo(0.85, 0.001));
+    expect(reloaded.details.first.fillRatios['A'], closeTo(0.10, 0.001));
+  });
+
+  test('learned OCR corrections round-trip and load returns empty map when nothing stored', () async {
+    // Nothing stored yet.
+    expect(await storage.loadLearnedCorrections(), isEmpty);
+
+    await storage.saveLearnedCorrections({
+      'ADTYA PUTRA PRATAMA': 'ADITYA PUTRA PRATAMA',
+      'FAKHIRA MAISA': 'FAKHIRA MAISA RISANI',
+    });
+    expect(
+      await storage.loadLearnedCorrections(),
+      {
+        'ADTYA PUTRA PRATAMA': 'ADITYA PUTRA PRATAMA',
+        'FAKHIRA MAISA': 'FAKHIRA MAISA RISANI',
+      },
+    );
+
+    // Saving again replaces the whole map.
+    await storage.saveLearnedCorrections({'X': 'Y'});
+    expect(await storage.loadLearnedCorrections(), {'X': 'Y'});
+
+    // Corrupt stored data never throws: load returns an empty map.
+    final file = File(
+      '${tempDir.path}${Platform.pathSeparator}learned_ocr_corrections.json',
+    );
+    await file.writeAsString('not json{{{');
+    expect(await storage.loadLearnedCorrections(), isEmpty);
+
+    // An empty file is likewise treated as nothing stored.
+    await file.writeAsString('   ');
+    expect(await storage.loadLearnedCorrections(), isEmpty);
   });
 
   test('exports deterministic Excel CSV with UTF-8 BOM and required header', () async {

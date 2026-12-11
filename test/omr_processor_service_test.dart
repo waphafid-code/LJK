@@ -110,6 +110,11 @@ void main() {
       expect(eval.details[1].needsCheck, isFalse);
     });
 
+    // Part C note: the 0.16 delta below is NOT a knife edge any more.
+    // Q1's delta (0.24) is decisive (>= 0.16 + 0.03 hysteresis); Q2's
+    // delta (0.14) falls inside the ±0.03 hysteresis band around 0.16
+    // and stays needsCheck. See the 'Deterministic OMR (Part C)' group
+    // for the exact 0.15/0.16/0.20 boundary cases.
     test('relative contrast scoring accepts faint 2B pencil (>=0.30, delta >=0.16) and flags double dark (>=0.32)', () {
       // Q1: faint 2B mark on 'C' (0.34), faint erasure on 'B' (0.10) -> delta 0.24 >= 0.16 -> 'C' (correct for Tipe A #1)
       // Q2: two dark marks 'A' (0.48) and 'D' (0.34) -> secondMaxFill >= 0.32 -> needsCheck / double
@@ -137,6 +142,291 @@ void main() {
 
       expect(eval.details[2].status, AnswerStatus.multiMarked);
       expect(eval.pgBiasa.multiMarked, 1);
+    });
+  });
+
+
+  group('Deterministic OMR (Part C)', () {
+    final key = AnswerKeyConfig.defaults().tipeA;
+    final processor = OmrProcessorService();
+
+    test('hysteresis: fills 0.41/0.42/0.43 stay needsCheck, 0.46 grades decisively', () {
+      // Q1-Q4 of Tipe A expect C, A, E, B. A top fill within ±0.03 of
+      // the 0.42 threshold is not a decisive mark — a 0.01 re-scan wobble
+      // must not flip correct/wrong — so all three stay needsCheck even
+      // though 0.43 is nominally above 0.42. 0.46 (>= 0.42 + 0.03) grades.
+      final ratios = <int, Map<String, double>>{
+        1: {'C': 0.41, 'B': 0.01, 'A': 0.01, 'D': 0.01, 'E': 0.01},
+        2: {'A': 0.42, 'B': 0.01, 'C': 0.01, 'D': 0.01, 'E': 0.01},
+        3: {'E': 0.43, 'B': 0.01, 'A': 0.01, 'C': 0.01, 'D': 0.01},
+        4: {'B': 0.46, 'A': 0.01, 'C': 0.01, 'D': 0.01, 'E': 0.01},
+      };
+      final eval = processor.evaluateAnswers(
+        detectedByQuestion: const {},
+        answerKey: key,
+        fillRatiosByQuestion: ratios,
+        fillThreshold: 0.42,
+      );
+
+      expect(eval.details[0].status, AnswerStatus.needsCheck);
+      expect(eval.details[0].needsCheck, isTrue);
+      expect(eval.details[1].status, AnswerStatus.needsCheck);
+      expect(eval.details[2].status, AnswerStatus.needsCheck);
+      expect(eval.details[3].status, AnswerStatus.correct);
+      expect(eval.details[3].detectedOptions, {'B'});
+      expect(eval.details[3].needsCheck, isFalse);
+    });
+
+    test('hysteresis: relative delta 0.15/0.16 stays needsCheck, 0.20 wins', () {
+      // Decisive relative gap is >= 0.16 + 0.03 = 0.19. Deltas of 0.15
+      // and 0.16 sit inside the ±0.03 band around 0.16 and stay
+      // needsCheck; a 0.20 gap wins.
+      final ratios = <int, Map<String, double>>{
+        1: {'C': 0.60, 'B': 0.45, 'A': 0.01, 'D': 0.01, 'E': 0.01},
+        2: {'A': 0.60, 'B': 0.44, 'C': 0.01, 'D': 0.01, 'E': 0.01},
+        3: {'E': 0.60, 'B': 0.40, 'A': 0.01, 'C': 0.01, 'D': 0.01},
+      };
+      final eval = processor.evaluateAnswers(
+        detectedByQuestion: const {},
+        answerKey: key,
+        fillRatiosByQuestion: ratios,
+        fillThreshold: 0.42,
+      );
+
+      expect(eval.details[0].status, AnswerStatus.needsCheck);
+      expect(eval.details[1].status, AnswerStatus.needsCheck);
+      expect(eval.details[2].status, AnswerStatus.correct);
+      expect(eval.details[2].detectedOptions, {'E'});
+    });
+
+    test('relative contrast does not override the printed-letter band (0.35..0.49)', () {
+      // A top fill of 0.38-0.40 with a huge gap over the other options
+      // looks like a win under the old rule (top >= 0.30, delta >= 0.16),
+      // but an unshaded hollow printed letter alone scores ~0.35-0.49,
+      // so it stays needsCheck. A 0.34 top (below the band) still wins.
+      final ratios = <int, Map<String, double>>{
+        1: {'C': 0.40, 'B': 0.05, 'A': 0.02, 'D': 0.01, 'E': 0.01},
+        2: {'A': 0.38, 'B': 0.02, 'C': 0.01, 'D': 0.01, 'E': 0.01},
+        3: {'E': 0.34, 'B': 0.10, 'A': 0.03, 'D': 0.02, 'C': 0.01},
+      };
+      final eval = processor.evaluateAnswers(
+        detectedByQuestion: const {},
+        answerKey: key,
+        fillRatiosByQuestion: ratios,
+        fillThreshold: 0.42,
+      );
+
+      expect(eval.details[0].status, AnswerStatus.needsCheck);
+      expect(eval.details[1].status, AnswerStatus.needsCheck);
+      expect(eval.details[2].status, AnswerStatus.correct);
+      expect(eval.details[2].detectedOptions, {'E'});
+    });
+
+    test('equal fill ratios resolve deterministically and never silently crown a winner', () {
+      final ratios = <int, Map<String, double>>{
+        // Exact tie at 0.46: ambiguous grey, not a winner.
+        1: {'A': 0.46, 'B': 0.46, 'C': 0.01, 'D': 0.01, 'E': 0.01},
+        // Exact tie at 0.55: two dark marks -> multiMarked, deterministically.
+        2: {'A': 0.55, 'B': 0.55, 'C': 0.01, 'D': 0.01, 'E': 0.01},
+      };
+
+      OmrEvaluationResult run() => processor.evaluateAnswers(
+            detectedByQuestion: const {},
+            answerKey: key,
+            fillRatiosByQuestion: ratios,
+            fillThreshold: 0.42,
+          );
+
+      final first = run();
+      final second = run();
+
+      // Tied leaders are reported alphabetically-first (A before B);
+      // the question stays needsCheck instead of guessing a winner.
+      expect(first.details[0].status, AnswerStatus.needsCheck);
+      expect(first.details[0].detectedOptions, {'A', 'B'});
+      expect(first.details[1].status, AnswerStatus.multiMarked);
+      expect(first.details[1].detectedOptions, {'A', 'B'});
+
+      // Identical input -> byte-identical verdicts on every run.
+      for (var i = 0; i < first.details.length; i++) {
+        expect(second.details[i].status, first.details[i].status);
+        expect(second.details[i].detectedOptions, first.details[i].detectedOptions);
+        expect(second.details[i].fillRatios, first.details[i].fillRatios);
+        expect(second.details[i].toJson(), first.details[i].toJson());
+      }
+    });
+
+    test('same image bytes processed twice give identical details', () async {
+      final layout = LayoutConfig.defaults();
+      final syntheticBytes = _buildSyntheticLjkSheet(
+        key: key,
+        layout: layout,
+        blankQuestionNumbers: {3},
+        wrongOverrides: {
+          1: {'E'},
+          16: {'A'},
+        },
+      );
+
+      final first = await processor.processImage(
+        imageBytes: syntheticBytes,
+        answerKey: key,
+        layoutConfig: layout,
+        fillThreshold: 0.42,
+      );
+      final second = await processor.processImage(
+        imageBytes: syntheticBytes,
+        answerKey: key,
+        layoutConfig: layout,
+        fillThreshold: 0.42,
+      );
+
+      expect(first.details.length, 35);
+      expect(second.details.length, 35);
+      for (var i = 0; i < first.details.length; i++) {
+        final a = first.details[i];
+        final b = second.details[i];
+        expect(b.number, a.number);
+        expect(b.status, a.status);
+        expect(b.detectedOptions, a.detectedOptions);
+        expect(b.fillRatios, a.fillRatios);
+        expect(b.toJson(), a.toJson());
+      }
+      expect(second.totalBenar, first.totalBenar);
+      expect(second.totalSalah, first.totalSalah);
+      expect(second.cleanWarpedImageBytes, first.cleanWarpedImageBytes);
+      // Same engine and warp path on both runs — no silent engine switch.
+      expect(second.usedOpenCv, first.usedOpenCv);
+      expect(second.warpPath, first.warpPath);
+      expect(second.engineFallback, first.engineFallback);
+    });
+
+    test('engine fallback is flagged engineFallback, not silently different', () async {
+      final layout = LayoutConfig.defaults();
+      final syntheticBytes = _buildSyntheticLjkSheet(
+        key: key,
+        layout: layout,
+        blankQuestionNumbers: {3},
+        wrongOverrides: {
+          1: {'E'},
+          16: {'A'},
+        },
+      );
+
+      // Forced Pure Dart run: the fallback flag must be set and the warp
+      // path must say so, even though a grading is still produced.
+      final fallback = await processor.processImage(
+        imageBytes: syntheticBytes,
+        answerKey: key,
+        layoutConfig: layout,
+        fillThreshold: 0.42,
+        forcePureDart: true,
+      );
+      expect(fallback.usedOpenCv, isFalse);
+      expect(fallback.engineFallback, isTrue);
+      expect(fallback.warpPath, OmrProcessorService.warpPathPureDart);
+      expect(fallback.details.length, 35);
+
+      // The normal run uses OpenCV and is not flagged as a fallback.
+      final normal = await processor.processImage(
+        imageBytes: syntheticBytes,
+        answerKey: key,
+        layoutConfig: layout,
+        fillThreshold: 0.42,
+      );
+      expect(normal.usedOpenCv, isTrue);
+      expect(normal.engineFallback, isFalse);
+      expect(normal.warpPath, isNot(OmrProcessorService.warpPathPureDart));
+    });
+
+    test('fillThreshold default stays 0.42 and is only adjustable between batches', () {
+      expect(AnswerKeyConfig.defaultFillThreshold, 0.42);
+      expect(OmrProcessorService.defaultFillThreshold, 0.42);
+      expect(AnswerKeyConfig.defaults().fillThreshold, 0.42);
+
+      final adjusted = AnswerKeyConfig.defaults().copyWith(fillThreshold: 0.5);
+      expect(adjusted.fillThreshold, 0.5);
+      // The default itself never moves.
+      expect(AnswerKeyConfig.defaults().fillThreshold, 0.42);
+    });
+  });
+
+  group('ScanResult audit fields (Part C)', () {
+    test('round-trips usedOpenCv, warpPath, engineFallback, previous score/time', () {
+      final scannedAt = DateTime.utc(2026, 12, 11, 10, 30);
+      final previousAt = DateTime.utc(2026, 12, 11, 9, 15);
+      final original = ScanResult(
+        studentId: 'XE1_01',
+        nama: 'Aditya Putra Pratama',
+        kelas: 'X E.1',
+        noAbsen: 1,
+        packageType: ExamPackage.tipeA,
+        pgBiasa: const SectionScore(correct: 13, wrong: 2, blank: 1),
+        pgKompleks: const SectionScore(correct: 9, wrong: 1),
+        benarSalah: const SectionScore(correct: 5, wrong: 0),
+        menjodohkan: const SectionScore(correct: 5, wrong: 0),
+        scannedAt: scannedAt,
+        usedOpenCv: false,
+        warpPath: OmrProcessorService.warpPathPureDart,
+        engineFallback: true,
+        previousScore: 30,
+        previousScannedAt: previousAt,
+        details: const [
+          QuestionDetailResult(
+            number: 1,
+            type: QuestionType.pgBiasa,
+            detectedOptions: {'C'},
+            expectedOptions: {'C'},
+            status: AnswerStatus.correct,
+            fillRatios: {'C': 0.78, 'A': 0.05},
+          ),
+        ],
+      );
+
+      final restored = ScanResult.fromJson(original.toJson());
+      expect(restored.usedOpenCv, isFalse);
+      expect(restored.warpPath, OmrProcessorService.warpPathPureDart);
+      expect(restored.engineFallback, isTrue);
+      expect(restored.previousScore, 30);
+      expect(restored.previousScannedAt, previousAt);
+      expect(restored.scannedAt, scannedAt);
+      expect(restored.details.first.fillRatios['C'], closeTo(0.78, 0.001));
+      expect(restored.toJson(), original.toJson());
+    });
+
+    test('old JSON without the new fields still loads with safe defaults', () {
+      final legacy = ScanResult.fromJson(<String, dynamic>{
+        'student_id': 'XE1_01',
+        'nama': 'Aditya Putra Pratama',
+        'kelas': 'X E.1',
+        'no_absen': 1,
+        'package_type': 'A',
+        'pg_biasa': const {'correct': 13, 'wrong': 2},
+        'pg_kompleks': const {'correct': 9, 'wrong': 1},
+        'benar_salah': const {'correct': 5, 'wrong': 0},
+        'menjodohkan': const {'correct': 5, 'wrong': 0},
+        'scanned_at': '2026-12-11T10:30:00.000Z',
+        'ocr_confidence': 1.0,
+      });
+      expect(legacy.usedOpenCv, isTrue);
+      expect(legacy.warpPath, 'unknown');
+      expect(legacy.engineFallback, isFalse);
+      expect(legacy.previousScore, isNull);
+      expect(legacy.previousScannedAt, isNull);
+    });
+
+    test('QuestionDetailResult round-trips fillRatios', () {
+      const detail = QuestionDetailResult(
+        number: 2,
+        type: QuestionType.pgBiasa,
+        detectedOptions: {'A'},
+        expectedOptions: {'A'},
+        status: AnswerStatus.correct,
+        fillRatios: {'A': 0.65, 'B': 0.12, 'C': 0.03},
+      );
+      final restored = QuestionDetailResult.fromJson(detail.toJson());
+      expect(restored.fillRatios, detail.fillRatios);
+      expect(restored.toJson(), detail.toJson());
     });
   });
 
@@ -338,8 +628,8 @@ void main() {
         gray,
         w,
         h,
-        blockSize: 31,
-        c: 12,
+        blockSize: OmrProcessorService.adaptiveThresholdBlockSize,
+        c: OmrProcessorService.adaptiveThresholdC,
       );
 
       final shifted = layout.copyWith(

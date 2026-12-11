@@ -160,7 +160,10 @@ void main() {
     final bytes = Uint8List.fromList(img.encodeJpg(canvas, quality: 92));
     final draft = await provider.processCapturedImage(bytes);
 
-    expect(draft.selectedStudent.id, 'XE1_01');
+    expect(draft.selectedStudent?.id, 'XE1_01');
+    expect(draft.hasIdentifiedStudent, isTrue);
+    expect(draft.canSave, isTrue);
+    expect(draft.isRescan, isFalse);
     expect(draft.ocrMatch.detectedClass, 'X E.1');
     expect(draft.ocrMatch.isHighConfidence, isTrue);
     expect(draft.manualTogglePackage, ExamPackage.tipeA);
@@ -213,16 +216,25 @@ void main() {
     expect(draft.packageType, ExamPackage.tipeB);
     expect(draft.wasPackageAutoAdjusted, isTrue);
     expect(draft.isPackageAutoDetected, isTrue);
+    expect(draft.selectedStudent?.id, 'XE1_01');
+    expect(draft.canSave, isTrue);
     expect(draft.requiresManualStudentConfirmation, isFalse);
     expect(provider.activePackage, ExamPackage.tipeB);
   });
 
-  test('flags requiresManualStudentConfirmation when OCR confidence is below 0.45 on blank sheet', () async {
+  test('leaves the student unidentified and unsaveable when OCR confidence is below 0.68 on blank sheet', () async {
     final canvas = img.Image(width: 400, height: 600);
     img.fill(canvas, color: img.ColorRgb8(245, 245, 245));
     final bytes = Uint8List.fromList(img.encodeJpg(canvas, quality: 85));
     final draft = await provider.processCapturedImage(bytes);
+    // No fallback to students.first: a blank sheet must not become Aditya.
+    expect(draft.selectedStudent, isNull);
+    expect(draft.hasIdentifiedStudent, isFalse);
+    expect(draft.hasConfidentIdentity, isFalse);
+    expect(draft.canSave, isFalse);
     expect(draft.requiresManualStudentConfirmation, isTrue);
+    expect(draft.ocrMargin, 0.0);
+    expect(() => draft.toScanResult(), throwsStateError);
   });
 
   test('defaults match official Tipe A/B keys and auto-migrate legacy swapped keys', () async {

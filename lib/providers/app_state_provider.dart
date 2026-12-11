@@ -106,9 +106,9 @@ class PendingScanDraft {
   /// True when OCR identified a student confidently: a match exists with
   /// confidence >= 0.68 and a top-2 margin >= 0.08.
   ///
-  /// NOTE: the matcher still returns its best guess even at confidence 0.0,
-  /// so this provider — not the matcher — decides whether the identity is
-  /// usable. [selectedStudent] is only ever that confident match.
+  /// NOTE: the matcher now returns null below the acceptance gate, and
+  /// this provider re-checks confidence + margin as defence in depth.
+  /// [selectedStudent] is only ever that confident match.
   bool get hasConfidentIdentity =>
       ocrMatch.matchedStudent != null &&
       ocrMatch.confidence >= kIdentityConfidenceThreshold &&
@@ -146,6 +146,9 @@ class PendingScanDraft {
       scannedAt: DateTime.now(),
       ocrConfidence: ocrMatch.confidence,
       details: omrResult.details,
+      usedOpenCv: omrResult.usedOpenCv,
+      warpPath: omrResult.warpPath,
+      engineFallback: omrResult.engineFallback,
     );
   }
 }
@@ -158,7 +161,13 @@ class AppStateProvider extends ChangeNotifier {
     OcrMatcherService? ocrMatcherService,
     OmrProcessorService? omrProcessorService,
   })  : _storageService = storageService ?? StorageService(),
-        _ocrMatcherService = ocrMatcherService ?? OcrMatcherService(),
+        _ocrMatcherService = ocrMatcherService ??
+            OcrMatcherService(
+              // Same instance when one was injected; otherwise a second
+              // file-based StorageService pointing at the same on-disk
+              // file, so learned OCR corrections still persist.
+              storageService: storageService ?? StorageService(),
+            ),
         _omrProcessorService = omrProcessorService ?? OmrProcessorService();
 
   final StorageService _storageService;
